@@ -30,7 +30,7 @@ const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudge
 const dflashTraceEnabled = @import("mtp/trace.zig").dflashTraceEnabled;
 const dflashTreeNodes = @import("dflash_tree.zig").dflashTreeNodes;
 const jointCopy = @import("dflash_tree.zig").jointCopy;
-const contextCopy = @import("dflash_tree.zig").contextCopy;
+const planCopy = @import("dflash_tree.zig").planCopy;
 const filteredProbsBlock = @import("../sampling/spec_sampling.zig").filteredProbsBlock;
 const mtp_acceptance = @import("../../../sdk/spec/mtp_acceptance.zig");
 const mtpBatchedAcceptGraph = @import("mtp/batched_graph.zig").mtpBatchedAcceptGraph;
@@ -259,7 +259,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     const joint = tree_round and !serial and jointCopy();
     var joint_owned: []u32 = &.{};
     defer if (joint_owned.len > 0) allocator.free(joint_owned);
-    if (tree_round and self.dflash_copy_silent > 0 and !joint) {
+    if (tree_round and self.dflash_copy_silent > 0) {
         self.dflash_copy_silent -= 1;
     } else if (tree_round) {
         const prompt = self.prompt_ids_owned;
@@ -268,8 +268,10 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         defer allocator.free(committed);
         pld_index.tailWindow(committed, prompt, gen, t1);
         var tree_copy: ?[]const u32 = null;
-        if (contextCopy(committed, dflashTreeNodes(m), joint)) |c| {
-            if (joint) joint_owned = try allocator.dupe(u32, c) else tree_copy = c;
+        switch (planCopy(committed, dflashTreeNodes(m), joint)) {
+            .none => {},
+            .chain => |c| tree_copy = c,
+            .branch => |c| joint_owned = try allocator.dupe(u32, c),
         }
         var from_record = false;
         if (tree_copy == null and joint_owned.len == 0) {
