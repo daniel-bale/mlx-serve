@@ -12,6 +12,7 @@ const distributed_mod = @import("../../../engines/mlx/cluster/distributed.zig");
 const gather_qmm_nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
 const gather_qmv = @import("../../../sdk/blocks/moe/gather_qmv.zig");
 const gather_qmv_rows = @import("../../../sdk/blocks/moe/gather_qmv_rows.zig");
+const grouped_qmv = @import("../../../sdk/blocks/moe/grouped_qmv.zig");
 const down_reduce = @import("../../../sdk/blocks/moe/down_reduce.zig");
 const moe_fp4 = @import("../../../sdk/blocks/moe/moe_fp4.zig");
 const moe_affine4 = @import("../../../sdk/blocks/moe/moe_affine4.zig");
@@ -41,7 +42,7 @@ const gatherExpertMm = @import("../../../sdk/blocks/moe/experts.zig").gatherExpe
 const gguf_kernels = @import("../../../sdk/quant/gguf/kernels.zig");
 const moeCudaFormat = gather_qmv_rows.moeCudaFormat;
 const moeDecodeDispatchArm = gather_qmv_rows.moeDecodeDispatchArm;
-const gatherQmvGateUpRows = gather_qmv_rows.gatherQmvGateUpRows;
+const gatherQmvGateUpRowsScaled = gather_qmv_rows.gatherQmvGateUpRowsScaled;
 const gatherQmvDownReduce = down_reduce.gatherQmvDownReduce;
 const gatherQmvDownReduceRows = down_reduce.gatherQmvDownReduceRows;
 const gatherQmvDownReduceRowsEligible = down_reduce.gatherQmvDownReduceRowsEligible;
@@ -467,6 +468,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     // True when the affine-4 down kernel already added the gated shared expert.
     var shared_fused = false;
     var cost_arm: u8 = 4;
+    const grouped_before = gather_qmv_rows.moeStats().moe_grouped_layers;
 
     const cuda_fmt = if (mlx.cudaAvailable()) moeCudaFormat(B * S, gate_qp.mode, up_qp.mode, down_qp.mode, cfg.hidden_act == .silu, false, mw.up_expert_scale.ctx != null, cfg.swiglu_clamp or cfg.swiglu_limit > 0.0) else null;
     const fp4_shared: ?moe_affine4.Shared = if (B * S == 1) if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null else null;
@@ -484,11 +486,14 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         moe_reduced = true;
         shared_fused = shared_down != null;
         cost_arm = 1;
-    } else if (moeDecodeDispatchArm(B, S, K, false, (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0) == .rows and
+    } else if ((moeDecodeDispatchArm(B, S, K, false, (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0) == .rows or
+        (grouped_qmv.eligibleVerify(B, S, gate_qp, up_qp, down_qp, has_gate_scale or mw.up_expert_scale.ctx != null) and
+            (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) == 0 and
+            !qwen4Standin().moe_gateup and !qwen4Standin().moe_down)) and
         useGatherQmvDecode(self, gate_qp, up_qp) and mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
         try self.moeDecodeGatherQmvRows(&down_out, expert_x, inds, norm_scores, &moe_reduced, mw, gate_qp, up_qp, down_qp, D, K, B, S))
     {
-        gather_qmv_rows.moeStats().moe_rows_fused_layers +%= 1;
+        if (gather_qmv_rows.moeStats().moe_grouped_layers == grouped_before) gather_qmv_rows.moeStats().moe_rows_fused_layers +%= 1;
         cost_arm = 1;
     } else if (cuda_fmt != null and try self.moeCudaDecode(&down_out, expert_x, inds, norm_scores, mw, cuda_fmt.?)) {
         moe_reduced = true;
@@ -1020,7 +1025,9 @@ pub fn moeDecodeGatherQmvRows(
     seq: c_int,
 ) !bool {
     const B = batch * seq; // one kernel row per token
-    if (!gatherQmvDownReduceRowsEligible(self.config.hidden_act, gate_qp, up_qp, down_qp, D)) return false;
+    const grouped_ok = self.config.hidden_act == .silu and grouped_qmv.eligibleVerify(batch, seq, gate_qp, up_qp, down_qp, mw.gate_expert_scale.ctx != null or mw.up_expert_scale.ctx != null);
+    const rows_ok = gatherQmvDownReduceRowsEligible(self.config.hidden_act, gate_qp, up_qp, down_qp, D) and moeDecodeDispatchArm(batch, seq, K, false, false) == .rows;
+    if (!grouped_ok and !rows_ok) return false;
     var inds_u32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(inds_u32);
     {
@@ -1035,7 +1042,46 @@ pub fn moeDecodeGatherQmvRows(
     const dshape = [_]c_int{ B, D };
     try mlx.check(mlx.mlx_reshape(&x_2d, expert_x, &dshape, 2, self.s));
 
-    const act_3d = (try gatherQmvGateUpRows(
+    if (grouped_ok) {
+        var scores_2d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(scores_2d);
+        const kshape2 = [_]c_int{ B, K };
+        try mlx.check(mlx.mlx_reshape(&scores_2d, norm_scores, &kshape2, 2, self.s));
+        if (try grouped_qmv.moeGrouped(
+            self.s,
+            x_2d,
+            inds_u32,
+            scores_2d,
+            mw.switch_gate_w,
+            mw.switch_gate_s,
+            mw.switch_gate_b,
+            mw.switch_up_w,
+            mw.switch_up_s,
+            mw.switch_up_b,
+            mw.switch_down_w,
+            mw.switch_down_s,
+            mw.switch_down_b,
+            gate_qp.bits,
+            gate_qp.group_size,
+            gate_qp.mode,
+            down_qp.bits,
+            down_qp.group_size,
+            down_qp.mode,
+        )) |grouped_out| {
+            defer _ = mlx.mlx_array_free(grouped_out);
+            var grouped_3d = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(grouped_3d);
+            try mlx.check(mlx.mlx_reshape(&grouped_3d, grouped_out, &[_]c_int{ batch, seq, D }, 3, self.s));
+            _ = mlx.mlx_array_free(out.*);
+            out.* = grouped_3d;
+            reduced.* = true;
+            gather_qmv_rows.moeStats().moe_grouped_layers +%= 1;
+            return true;
+        }
+    }
+    if (!rows_ok) return false;
+
+    const act_3d = (try gatherQmvGateUpRowsScaled(
         self.s,
         x_2d,
         mw.switch_gate_w,
@@ -1048,7 +1094,10 @@ pub fn moeDecodeGatherQmvRows(
         gate_qp.bits,
         gate_qp.group_size,
         gate_qp.mode,
-        if (mw.gate_expert_scale.ctx != null) mw.gate_expert_scale else null,
+        .{
+            .gate = if (mw.gate_expert_scale.ctx != null) mw.gate_expert_scale else null,
+            .up = if (mw.up_expert_scale.ctx != null) mw.up_expert_scale else null,
+        },
     )) orelse return false;
     defer _ = mlx.mlx_array_free(act_3d);
     var scores_2d = mlx.mlx_array_new();

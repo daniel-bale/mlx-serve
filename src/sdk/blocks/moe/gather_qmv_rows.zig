@@ -24,6 +24,7 @@ var gqmv_gateup_rows_engaged: bool = false;
 const MoeStatsState = struct {
     moe_rows_fused_layers: u32 = 0,
     moe_sorted_layers: u32 = 0,
+    moe_grouped_layers: u32 = 0,
 };
 pub const moeStats_shared = @import("../../util/shared.zig").Shared(MoeStatsState, "moe_rows_stats", .{}, @This());
 const device = @import("../../../mlx/device.zig");

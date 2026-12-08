@@ -2786,6 +2786,7 @@ pub fn register(set: *kc.Set) !void {
     try registerVerify(set);
     try registerNax(set);
     try registerStream(set);
+    try @import("contract_grouped.zig").register(set);
 }
 
 fn registerGathers(set: *kc.Set) !void {
@@ -3163,4 +3164,8 @@ test "kernel contract moe: NAX gather kernels pass gates 1-4" {
     try std.testing.expectEqual(@as(usize, 0), t.skipped);
     try std.testing.expectEqual(mine.items.len, t.passed);
     try std.testing.expectEqual(@as(usize, 0), t.problems());
+}
+
+test {
+    _ = @import("contract_grouped.zig");
 }
