@@ -780,7 +780,7 @@ const Dec = struct {
                 // q and k are then exact (the scales), and a state of 8-bit multiples of 256 drives kv past fp16's
                 // range (all positive, so its sum passes 65504). The prework alone gets distinct integers (its squares pass fp16's range).
                 for (0..CH) |ch| self.cw[ch * 4 ..][0..4].* = .{ 0, 0, 0, 1 };
-                const flat = c.kind != .prework and c.kind != .k1p;
+                const flat = c.kind != .prework and c.kind != .k1p and !(c.kind == .record and c.st == c.dt and c.reads == .wide);
                 for (self.qkv) |*x| x.* = if (flat) 16 else @floatFromInt(rng.intRangeAtMost(i32, 16, 64));
                 @memset(self.b_in, 16);
                 @memset(self.a_in, 0);
@@ -1046,7 +1046,7 @@ const Dec = struct {
                 o[0] = try self.rotate(a, gated, acc);
             },
             .k1, .k1s, .fold, .record => {
-                const pw = try self.prework(a, win, null, order);
+                const pw = try self.prework(a, win, if (c.kind == .record and c.reads != .act) acc else null, order);
                 const ys = try a.alloc(Val, S * VD);
                 const final = try a.alloc(Val, PLANE);
                 const seq: ?[]Val = if (c.kind == .k1 or c.kind == .record) null else try a.alloc(Val, S * PLANE);
@@ -1223,7 +1223,8 @@ fn registerDecode(set: *kc.Set) !void {
     try addDec(set, "gdn_decode_recur_seq_fold bf16 swish, bf16 state", .{ .kind = .fold }, &.{ 1, 4, 8 });
     try addDec(set, "gdn_decode_recur_seq_fold bf16 sigmoid, f32 state (gated, conv)", .{ .kind = .fold, .st = f32s, .swish = false, .reads = .act }, &.{ 2, 8 });
     try addDec(set, "gdn_decode_recur_seq_fold bf16 sigmoid, f32 state (states)", .{ .kind = .fold, .st = f32s, .swish = false, .reads = .wide }, &.{ 2, 8 });
-    try addDec(set, "gdn_decode_recur_seq_fold_record bf16 swish, bf16 state", .{ .kind = .record }, &.{ 1, 4, 8 });
+    try addDec(set, "gdn_decode_recur_seq_fold_record bf16 swish, bf16 state (gated, conv, state)", .{ .kind = .record, .reads = .act }, &.{ 1, 4, 8 });
+    try addDec(set, "gdn_decode_recur_seq_fold_record bf16 swish, bf16 state (record)", .{ .kind = .record, .reads = .wide }, &.{ 1, 4, 8 });
     try addDec(set, "gdn_decode_recur_seq_fold_record bf16 sigmoid, f32 state (gated, conv)", .{ .kind = .record, .st = f32s, .swish = false, .reads = .act }, &.{ 2, 8 });
     try addDec(set, "gdn_decode_recur_seq_fold_record bf16 sigmoid, f32 state (state, record)", .{ .kind = .record, .st = f32s, .swish = false, .reads = .wide }, &.{ 2, 8 });
     try addDec(set, "gdn_decode_tree_pre bf16, bf16 gate (q, k, v, g)", .{ .kind = .k1p, .reads = .wide }, &.{ 2, 8, 16 });

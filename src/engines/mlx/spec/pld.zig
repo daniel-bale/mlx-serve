@@ -324,7 +324,10 @@ pub fn nextPld(
         for (entries) |*entry| transformer_mod.ssmFreeSpecCapture(entry);
     };
     self.ctx.capture_ssm_seq = self.ctx.ssm_entries != null;
-    var verify_logits = try xfm.forwardWith(&self.ctx, verify_input);
+    var verify_logits = xfm.forwardWith(&self.ctx, verify_input) catch |e| {
+        self.ctx.capture_ssm_seq = false;
+        return e;
+    };
     errdefer _ = mlx.mlx_array_free(verify_logits);
     self.ctx.capture_ssm_seq = false;
     // verify_logits shape [1, 1+m, V]. Sliced and freed below.

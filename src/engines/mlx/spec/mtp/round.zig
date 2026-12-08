@@ -494,6 +494,9 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     defer self.ctx.pipeline_build = 0;
     self.ctx.spec_verify = true;
     defer self.ctx.spec_verify = false;
+    errdefer if (self.ctx.ssm_entries) |entries| {
+        for (entries) |*entry| transformer_mod.ssmFreeSpecCapture(entry);
+    };
     const verify_logits = xfm.forwardWithCaptureAll(&self.ctx, st.verify_input, &new_hidden, &verify_hidden_all) catch |e| {
         self.ctx.ple_defer = false;
         self.ctx.capture_ssm_seq = false;
