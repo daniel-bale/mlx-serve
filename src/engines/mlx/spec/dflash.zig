@@ -28,6 +28,7 @@ const Generator = @import("../generate/generator.zig").Generator;
 const MTP_EV_EMA_BETA = @import("mtp/depth.zig").MTP_EV_EMA_BETA;
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudget;
+const capAcceptedAtStop = @import("verify.zig").capAcceptedAtStop;
 const dflashTraceEnabled = @import("mtp/trace.zig").dflashTraceEnabled;
 const dflashTreeNodes = @import("dflash_tree.zig").dflashTreeNodes;
 const filteredProbsBlock = @import("../sampling/spec_sampling.zig").filteredProbsBlock;
@@ -236,8 +237,10 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // Prefix snapshots keep assistant K/V without the LiLiCorr anchor.
     // A plain round supplies a fresh committed row for the next draft.
     if (self.dmtp_round) {
-        if (serial or stochastic) return error.SpecDecodeUnsupported;
+        if (serial) return error.SpecDecodeUnsupported;
+        self.dflash_unobserved = true;
         return try dmtp_round.run(self, allocator, .{
+            .stochastic = stochastic,
             .anchor = t1,
             .anchor_pos = anchor_pos,
             .kv_step_snap = kv_step_snap,
@@ -772,6 +775,7 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
         defer _ = mlx.mlx_vector_array_free(eval_vec);
         _ = mlx.mlx_vector_array_append_value(eval_vec, draft_ids);
         if (pre_append) dctx.appendEvalArrays(eval_vec);
+        if (r.mtp_off0 != null) _ = mlx.mlx_vector_array_append_value(eval_vec, verify_hidden_all);
         if (batched_accept) |*bg| {
             _ = mlx.mlx_vector_array_append_value(eval_vec, bg.accept_p);
             if (bg.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, bg.accept_q);
@@ -824,11 +828,16 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     // and assistant-context commit so every representation of the turn —
     // returned tokens, generated_ids, usage, KV and DFlash context — ends
     // at exactly max_tokens.
+    const raw_accepted = accepted;
     accepted = capAcceptedForTokenBudget(
         accepted,
         self.completion_tokens,
         self.max_tokens,
     );
+    if (r.mtp_off0 != null) {
+        accepted = capAcceptedAtStop(drafts, accepted, self.eos_token_ids);
+        self.dmtp_stats.record(m, raw_accepted, 1 + accepted);
+    }
     if (serial) self.sampling.draw = self.generated_ids.items.len + accepted + 2;
 
     const next_pending: u32 = blk: {

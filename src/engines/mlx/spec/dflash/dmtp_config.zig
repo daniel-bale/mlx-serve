@@ -56,6 +56,7 @@ pub fn parse(c: Contract, head_dim: u32, block_size: u32) !?Config {
     if (!flag(c, "hc_per_branch_norm") or !flag(c, "use_final_hc_mixer")) return error.UnsupportedDmtpContract;
     if (c.get("has_final_layernorm")) |v| if (v != .bool or v.bool) return error.UnsupportedDmtpContract;
     if (flag(c, "use_pre_fc_norm") or flag(c, "mtp_drop_anchor") or flag(c, "mtp_t1_fusion")) return error.UnsupportedDmtpContract;
+    if (!std.mem.eql(u8, text(c, "mask_mode") orelse "", "consecutive")) return error.UnsupportedDmtpContract;
     if (c.get("rope_is_neox_style")) |v| if (v != .bool or !v.bool) return error.UnsupportedDmtpContract;
 
     const zcg = c.get("zero_centered_gamma") orelse return error.UnsupportedDmtpContract;
@@ -111,7 +112,7 @@ const PINNED =
     \\"hc_per_branch_norm":true,"use_final_hc_mixer":true,"has_final_layernorm":false,"use_pre_fc_norm":false,
     \\"zero_centered_gamma":{"block_norms":true,"hidden_norm":true,"pre_fc_norm":true,"hc_norm":true},
     \\"use_attn_output_gate":true,"clip_attn_output":null,"clip_mlp_output":1000.0,
-    \\"mtp_prefix":true,"mtp_t1_residual":true,"mtp_t1_residual_type":"frozen_t1_lowrank_rmsnorm",
+    \\"mask_mode":"consecutive","mtp_prefix":true,"mtp_t1_residual":true,"mtp_t1_residual_type":"frozen_t1_lowrank_rmsnorm",
     \\"mtp_t1_residual_rank":256,"mtp_t1_residual_eps":1e-06,"mtp_t1_residual_norm_zero_centered_gamma":false,
     \\"mtp_drop_anchor":false,"mtp_t1_fusion":false,"known_prefix_tokens":2,"mtp_t1_input_slot":1,
     \\"scored_query_slots":[1,2,3,4,5,6]}}
@@ -155,6 +156,7 @@ test "dmtp config: a contract outside the released checkpoint's is refused by na
         .{ "\"scored_query_slots\":[1,2,3,4,5,6]", "\"scored_query_slots\":[1,2,3,4,5]" },
         .{ "\"block_norms\":true", "\"block_norms\":false" },
         .{ "\"mtp_drop_anchor\":false", "\"mtp_drop_anchor\":true" },
+        .{ "\"mask_mode\":\"consecutive\"", "\"mask_mode\":\"fixed\"" },
     }) |edit| {
         try testing.expectError(error.UnsupportedDmtpContract, parsePinned(&.{edit}));
     }

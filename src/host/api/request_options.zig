@@ -250,6 +250,15 @@ pub fn requestEnableDrafter(explicit: ?std.json.Value, gemma_loaded: bool, dflas
     return !archBlocksAssistantSidecar(has_hybrid_layers, dflash_loaded);
 }
 
+/// A dual-anchor DFlash draft drafts with the MTP head too: its request keeps the head handle while the drafter is the selected mode.
+pub fn retainsHead(lm: *const LoadedModel, drafter_mode: bool, enable_mtp: bool) bool {
+    return headKept(mlx_engine.facts(lm).dmtp, lm.mtp != null, drafter_mode, enable_mtp);
+}
+
+fn headKept(dmtp_loaded: bool, head_loaded: bool, drafter_mode: bool, enable_mtp: bool) bool {
+    return dmtp_loaded and head_loaded and drafter_mode and enable_mtp;
+}
+
 pub const RequestSpec = struct { use_mtp: bool, use_drafter: bool, use_pld: bool };
 
 /// Generation requests between the router and their response's end (`router.handleConnection`).
@@ -532,4 +541,12 @@ test "requestHasCompany: a second generation request still before its submit is 
     try std.testing.expect(!requestHasCompany());
     text_gen_live.store(2, .monotonic);
     try std.testing.expect(requestHasCompany());
+}
+
+test "retainsHead: only a dual-anchor draft that was selected keeps the head, and an opt-out or a missing head drops it" {
+    try testing.expect(headKept(true, true, true, true));
+    try testing.expect(!headKept(false, true, true, true));
+    try testing.expect(!headKept(true, false, true, true));
+    try testing.expect(!headKept(true, true, false, true));
+    try testing.expect(!headKept(true, true, true, false));
 }

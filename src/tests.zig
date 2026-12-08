@@ -265,6 +265,7 @@ test {
     _ = @import("engines/mlx/spec/dflash/dmtp_fixture.zig");
     _ = @import("engines/mlx/spec/dflash/dmtp_released_test.zig");
     _ = @import("engines/mlx/spec/dmtp_round_test.zig");
+    _ = @import("engines/mlx/spec/dmtp_stats.zig");
     _ = @import("engines/mlx/spec/dflash/dmtp_config.zig");
     _ = @import("engines/mlx/spec/dflash/dmtp.zig");
     _ = @import("engines/mlx/spec/dflash/policy.zig");

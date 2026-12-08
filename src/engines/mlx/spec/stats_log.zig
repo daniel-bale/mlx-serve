@@ -169,6 +169,7 @@ pub fn logSpecStats(self: *const Generator) void {
                 self.dflash_stats.formatRows(&rows_buf),
             },
         );
+        if (self.dmtp_round) logDmtp(self);
         return;
     }
     if (self.drafter != null and self.drafter_attempted > 0) {
@@ -209,3 +210,21 @@ pub fn logSpecStats(self: *const Generator) void {
 
 // ── tests ──
 
+
+fn logDmtp(self: *const Generator) void {
+    const st = &self.dmtp_stats;
+    log.info(
+        "  [spec-stats] mode=dmtp suffix=argmax rounds={d} t1={d}/{d} suffix_proposed={d} suffix_reached={d} suffix_accepted={d} committed={d} head_ms={d:.1} draft_ms={d:.1}\n",
+        .{
+            st.rounds,
+            st.t1_accepted,
+            st.rounds,
+            st.suffix_proposed,
+            st.suffix_reached,
+            st.suffix_accepted,
+            st.committed,
+            @as(f64, @floatFromInt(st.head_ns)) / 1e6,
+            @as(f64, @floatFromInt(st.draft_ns)) / 1e6,
+        },
+    );
+}

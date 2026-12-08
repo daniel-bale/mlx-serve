@@ -14,7 +14,9 @@ const plugin_driver = @import("../plugin/driver.zig");
 const Generator = @import("../generate/generator.zig").Generator;
 const Tokenizer = @import("../../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 const Transformer = @import("../transformer.zig").Transformer;
+const DrafterStepResult = @import("drafter.zig").DrafterStepResult;
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
+const spec_sampling = @import("../sampling/spec_sampling.zig");
 
 const testing = std.testing;
 const Fx = dflash_mod.TinyFix;
@@ -92,9 +94,13 @@ const Rig = struct {
     }
 
     fn gen(self: *Rig, tokens: []const u32, max: u32, dmtp: bool) !Generator {
+        return self.genSampled(tokens, max, dmtp, .{ .temperature = 0.0 });
+    }
+
+    fn genSampled(self: *Rig, tokens: []const u32, max: u32, dmtp: bool, sampling: SamplingParams) !Generator {
         try self.xfm.resetCache();
         var tok: Tokenizer = undefined;
-        return Generator.initWithOptions(self.io, testing.allocator, &self.xfm, &tok, tokens, max, SamplingParams{ .temperature = 0.0 }, &.{}, if (dmtp) .{
+        return Generator.initWithOptions(self.io, testing.allocator, &self.xfm, &tok, tokens, max, sampling, &.{}, if (dmtp) .{
             .dflash_enabled = true,
             .dflash = &self.dm,
             .dflash_min_accepted_per_round = 0,
@@ -114,6 +120,27 @@ const Rig = struct {
 fn expectBookkeeping(g: *const Generator) !void {
     try testing.expectEqual(prompt.len + g.generated_ids.items.len - g.unforwarded_tail, g.ctx.cache.step);
     try testing.expectEqual(g.ctx.cache.step, g.dflash_ctx.?.absLen());
+}
+
+fn verifyOn(g: *Generator, draft_ids: mlx.mlx_array, off0: usize, stochastic: bool) !DrafterStepResult {
+    const slots = g.dflash.?.dmtp.?.config.scored_slots;
+    var ph = io_util.Stopwatch.init(g.timer.io);
+    return dflash_round.dflashVerify(g, testing.allocator, .{
+        .t1 = g.next_token_id,
+        .m = slots + 1,
+        .m_draft = slots + 1,
+        .anchor_pos = g.ctx.cache.step,
+        .kv_step_snap = g.ctx.cache.step,
+        .serial = false,
+        .stochastic = stochastic,
+        .tracing = false,
+        .ph = &ph,
+        .watch = ph,
+        .draft_ids = draft_ids,
+        .sel_path = null,
+        .draft_q = .{ .ctx = null },
+        .mtp_off0 = off0,
+    });
 }
 
 const HeadStep = struct {
@@ -152,7 +179,7 @@ test "dmtp round: a round of every accepted count commits the serial greedy stre
         try testing.expect(g.dmtp_round and g.mtp != null);
         try testing.expectEqual(want[0], g.next_token_id);
 
-        const p = try dmtp_round.propose(&g, a, g.next_token_id, g.ctx.cache.step);
+        const p = try dmtp_round.propose(&g, a, g.next_token_id, g.ctx.cache.step, null);
         defer _ = mlx.mlx_array_free(p.draft_ids);
         try testing.expectEqualSlices(c_int, &.{ 1, @intCast(slots + 1) }, ops.shape(p.draft_ids));
 
@@ -162,23 +189,7 @@ test "dmtp round: a round of every accepted count commits the serial greedy stre
         if (accept <= slots) crafted[accept] = @intCast((want[1 + accept] + 1) % Fx.VOCAB);
         const draft_ids = mlx.mlx_array_new_data(&crafted, &[_]c_int{ 1, @intCast(slots + 1) }, 2, .int32);
         defer _ = mlx.mlx_array_free(draft_ids);
-        var ph = io_util.Stopwatch.init(g.timer.io);
-        const res = try dflash_round.dflashVerify(&g, a, .{
-            .t1 = g.next_token_id,
-            .m = slots + 1,
-            .m_draft = slots + 1,
-            .anchor_pos = g.ctx.cache.step,
-            .kv_step_snap = g.ctx.cache.step,
-            .serial = false,
-            .stochastic = false,
-            .tracing = false,
-            .ph = &ph,
-            .watch = ph,
-            .draft_ids = draft_ids,
-            .sel_path = null,
-            .draft_q = .{ .ctx = null },
-            .mtp_off0 = p.off0,
-        });
+        const res = try verifyOn(&g, draft_ids, p.off0, false);
         defer a.free(res.tokens);
 
         try testing.expectEqual(@as(u32, @intCast(accept)), res.accepted_tokens);
@@ -238,4 +249,103 @@ test "dmtp round: the block is the checkpoint's width whatever the machine cap" 
     var g = try rig.gen(&prompt, 4, true);
     defer g.deinit(testing.allocator);
     try testing.expectEqual(@as(u32, 8), g.dflash_block_size);
+}
+
+const ANCHOR: u32 = 9;
+const DRAWS: usize = 600;
+const BUCKETS: usize = 8;
+
+const Target = struct { buckets: [BUCKETS]f64, top: i32 };
+
+fn targetBuckets(rig: *Rig, sampling: SamplingParams) !Target {
+    const a = testing.allocator;
+    var g = try rig.genSampled(&prompt, 8, true, sampling);
+    defer g.deinit(a);
+    var gr = ops.Graph.init(a, rig.xfm.s);
+    defer gr.deinit();
+    const ids = try gr.fromSlice(i32, &[_]i32{@intCast(ANCHOR)}, &.{ 1, 1 });
+    const logits = try gr.adopt(try rig.xfm.forwardWith(&g.ctx, ids));
+    const probs = try gr.adopt(try spec_sampling.probsAllPositions(logits, sampling, rig.xfm.s));
+    const flat = try gr.contiguous(try gr.astype(try gr.reshape(probs, &.{Fx.VOCAB}), .float32));
+    try ops.eval(flat);
+    const data = mlx.mlx_array_data_float32(flat).?[0..Fx.VOCAB];
+    var out: [BUCKETS]f64 = @splat(0);
+    var top: usize = 0;
+    for (data, 0..) |p, tok| {
+        out[tok % BUCKETS] += p;
+        if (p > data[top]) top = tok;
+    }
+    return .{ .buckets = out, .top = @intCast(top) };
+}
+
+fn draftedBuckets(rig: *Rig, sampling: SamplingParams, first: i32) !struct { buckets: [BUCKETS]u32, accepted: u32 } {
+    const a = testing.allocator;
+    var out: [BUCKETS]u32 = @splat(0);
+    var accepted: u32 = 0;
+    for (0..DRAWS) |i| {
+        var sp = sampling;
+        sp.seed = 1000 + i;
+        var g = try rig.genSampled(&prompt, 8, true, sp);
+        defer g.deinit(a);
+        g.next_token_id = ANCHOR;
+        const p = try dmtp_round.propose(&g, a, ANCHOR, g.ctx.cache.step, null);
+        defer _ = mlx.mlx_array_free(p.draft_ids);
+        try ops.eval(p.draft_ids);
+        var crafted: [8]i32 = undefined;
+        const proposed = mlx.mlx_array_data_int32(p.draft_ids).?;
+        const width: usize = @intCast(mlx.getShape(p.draft_ids)[1]);
+        @memcpy(crafted[0..width], proposed[0..width]);
+        crafted[0] = first;
+        const draft_ids = mlx.mlx_array_new_data(&crafted, &[_]c_int{ 1, @intCast(width) }, 2, .int32);
+        defer _ = mlx.mlx_array_free(draft_ids);
+        const res = try verifyOn(&g, draft_ids, p.off0, true);
+        defer a.free(res.tokens);
+        if (res.accepted_tokens > 0) accepted += 1;
+        const tok = if (res.accepted_tokens > 0) res.tokens[1] else g.next_token_id;
+        out[tok % BUCKETS] += 1;
+    }
+    return .{ .buckets = out, .accepted = accepted };
+}
+
+test "dmtp round: a sampled request's token after the anchor follows the target's own law, accepted or corrected" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var rig: Rig = undefined;
+    try rig.open();
+    defer rig.close();
+    for ([_]SamplingParams{
+        .{ .temperature = 0.8, .top_p = 0.95 },
+        .{ .temperature = 0.1, .top_p = 0.95 },
+    }) |sampling| {
+        const want = try targetBuckets(&rig, sampling);
+        const got = try draftedBuckets(&rig, sampling, want.top);
+        for (want.buckets, got.buckets) |p, n| {
+            const mean = p * DRAWS;
+            const sigma = @sqrt(@max(mean * (1 - p), 0.25));
+            try testing.expect(@abs(@as(f64, @floatFromInt(n)) - mean) <= 4.5 * sigma);
+        }
+        try testing.expect(got.accepted > 0);
+    }
+}
+
+test "dmtp round: a sampled stream ends at its token budget with the head history in step and every round counted" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.open();
+    defer rig.close();
+    var g = try rig.genSampled(&prompt, STREAM, true, .{ .temperature = 0.8, .top_p = 0.95, .seed = 5 });
+    defer g.deinit(a);
+    var emitted: usize = 0;
+    var rounds: u64 = 0;
+    while (try g.nextDflash(a)) |res| {
+        defer a.free(res.tokens);
+        emitted += res.tokens.len;
+        rounds += 1;
+        try expectBookkeeping(&g);
+        try testing.expect(emitted <= STREAM);
+    }
+    try testing.expectEqual(@as(usize, STREAM), emitted);
+    try testing.expectEqual(rounds - 1, g.dmtp_stats.rounds);
+    try testing.expectEqual(@as(u64, STREAM - 1), g.dmtp_stats.committed);
+    try testing.expectEqual(g.dmtp_stats.rounds * 6, g.dmtp_stats.suffix_proposed);
 }

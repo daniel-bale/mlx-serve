@@ -11,6 +11,7 @@ const DrafterStepResult = @import("drafter.zig").DrafterStepResult;
 const MAX_ROUND_DRAFTS = @import("mtp_head_ref.zig").MAX_ROUND_DRAFTS;
 
 pub const Round = struct {
+    stochastic: bool,
     anchor: u32,
     anchor_pos: usize,
     kv_step_snap: usize,
@@ -25,7 +26,7 @@ pub const Proposal = struct {
     off0: usize,
 };
 
-pub fn propose(self: *Generator, allocator: std.mem.Allocator, anchor: u32, anchor_pos: usize) !Proposal {
+pub fn propose(self: *Generator, allocator: std.mem.Allocator, anchor: u32, anchor_pos: usize, ph: ?*io_util.Stopwatch) !Proposal {
     const xfm = self.xfm;
     const model = self.dflash.?;
     const d = &model.dmtp.?;
@@ -36,37 +37,50 @@ pub fn propose(self: *Generator, allocator: std.mem.Allocator, anchor: u32, anch
     var chain = try self.mtpChainInit(allocator, .{ .m_lo = 1, .m_hi = 1, .tau_ln = 0 }, anchor);
     defer chain.deinit(allocator);
     chain.keep_head_x = true;
+    const head_cache = &self.mtp_cache.?;
+    errdefer head_cache.truncate(chain.off0, xfm.s) catch {};
     try self.mtpChainBuild(&chain, 0, 1);
     const head_x = chain.head_x orelse return error.DmtpHeadInput;
+    if (ph) |w| {
+        try ops.eval(chain.draft_arrs[0]);
+        const ns = w.read();
+        self.dmtp_stats.head_ns += ns;
+        self.dflash_trace.add(.head, ns);
+        w.reset();
+    }
     if (ops.shape(head_x)[ops.shape(head_x).len - 1] != hidden) return error.DmtpHeadInput;
 
     var g = ops.Graph.init(allocator, xfm.s);
     defer g.deinit();
     const mask_ids = try allocator.alloc(i32, slots);
     defer allocator.free(mask_ids);
-    @memset(mask_ids, @intCast(model.config.mask_token_id));
+    dmtp_mod.maskIds(mask_ids, model.config.mask_token_id);
     const masks = try g.fromSlice(i32, mask_ids, &.{@intCast(slots)});
     const t1_row = try g.reshape(try g.astype(chain.draft_arrs[0], .int32), &.{1});
     const ids = try g.reshape(try g.concat(&.{ chain.t1_arr, t1_row, masks }, 0), &.{ 1, @intCast(slots + 2) });
     const embeds = try g.adopt(try xfm.rawEmbedding(ids));
     const noise = try dmtp_mod.conditionNoise(&g, d, embeds, try g.reshape(head_x, &.{ 1, 1, hidden }), cfg.t1_eps);
-    const block = try g.adopt(try dflash_mod.forwardBlock(model, &self.dflash_ctx.?, noise, anchor_pos));
+    const dctx = &self.dflash_ctx.?;
+    const ctx_rows = dctx.cache.step;
+    errdefer dctx.cache.truncate(ctx_rows, xfm.s) catch {};
+    const block = try g.adopt(try dflash_mod.forwardBlock(model, dctx, noise, anchor_pos));
     const logits = try g.adopt(try model.draftLogits(xfm, try g.sliceAxis(block, 1, @intCast(dmtp_mod.Config.T1_SLOT), @as(c_int, @intCast(dmtp_mod.Config.T1_SLOT + slots)))));
     const suffix = try g.astype(try g.argmax(logits, 2, false), .int32);
-    return .{
-        .draft_ids = g.escape(try g.concat(&.{ try g.reshape(t1_row, &.{ 1, 1 }), suffix }, 1)),
-        .off0 = chain.off0,
-    };
+    const draft_ids = g.escape(try g.concat(&.{ try g.reshape(t1_row, &.{ 1, 1 }), suffix }, 1));
+    errdefer _ = mlx.mlx_array_free(draft_ids);
+    if (ph) |w| {
+        try ops.eval(draft_ids);
+        const ns = w.read();
+        self.dmtp_stats.draft_ns += ns;
+        self.dflash_trace.add(.assist, ns);
+        w.reset();
+    }
+    return .{ .draft_ids = draft_ids, .off0 = chain.off0 };
 }
 
 pub fn run(self: *Generator, allocator: std.mem.Allocator, r: Round) !DrafterStepResult {
-    const p = try propose(self, allocator, r.anchor, r.anchor_pos);
+    const p = try propose(self, allocator, r.anchor, r.anchor_pos, if (r.tracing) r.ph else null);
     defer _ = mlx.mlx_array_free(p.draft_ids);
-    if (r.tracing) {
-        try ops.eval(p.draft_ids);
-        self.dflash_trace.add(.head, r.ph.read());
-        r.ph.reset();
-    }
     const slots = self.dflash.?.dmtp.?.config.scored_slots;
     return dflash_round.dflashVerify(self, allocator, .{
         .t1 = r.anchor,
@@ -75,7 +89,7 @@ pub fn run(self: *Generator, allocator: std.mem.Allocator, r: Round) !DrafterSte
         .anchor_pos = r.anchor_pos,
         .kv_step_snap = r.kv_step_snap,
         .serial = false,
-        .stochastic = false,
+        .stochastic = r.stochastic,
         .tracing = r.tracing,
         .ph = r.ph,
         .watch = r.watch,
@@ -119,12 +133,13 @@ pub fn commitHead(
         const kept = try g.sliceAxis(verify_hidden_all, 1, 0, @intCast(accepted));
         try mlx.check(mlx.mlx_array_set(&hist_hidden, try g.concat(&.{ self.last_hidden, kept }, 1)));
     }
-    self.mtp_hist_stash = .{ .ids = stash_ids, .hidden = hist_hidden, .n = n, .off0 = off0, .pad = pad };
-    for (ids[0..n], self.mtp_hist_stash.?.host_ids[0..n]) |v, *dst| dst.* = @intCast(v);
 
     var g = ops.Graph.init(allocator, s);
     defer g.deinit();
     const row = g.escape(try g.sliceAxis(verify_hidden_all, 1, @intCast(accepted), @as(c_int, @intCast(accepted)) + 1));
+
+    self.mtp_hist_stash = .{ .ids = stash_ids, .hidden = hist_hidden, .n = n, .off0 = off0, .pad = pad };
+    for (ids[0..n], self.mtp_hist_stash.?.host_ids[0..n]) |v, *dst| dst.* = @intCast(v);
     if (self.has_last_hidden) _ = mlx.mlx_array_free(self.last_hidden);
     self.last_hidden = row;
     self.has_last_hidden = true;

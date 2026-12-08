@@ -50,7 +50,7 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
             draft_sampling.temperature > 0.01,
             chain.conf_arrs != null and i < chain.plan.m_lo,
         );
-        const use_rerank = path != .full_logits;
+        const use_rerank = path != .full_logits or chain.keep_head_x;
         // `want_logits: bool` could not tell a rerank draft from a history
         // append: both skip the vocab projection, but the draft still needs
         // the vector that projection would have consumed.

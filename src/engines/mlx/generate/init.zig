@@ -80,6 +80,10 @@ fn finishGen(gen: Generator, options: InitOptions) Generator {
     return g;
 }
 
+pub fn requestKeyed(config: *const model_mod.ModelConfig, sampling: SamplingParams) bool {
+    return (config.rowExactDecode() or (env.on(.MLX_SERVE_KEYED_SAMPLING) and !sampling.shapesLogits())) and mlx.metalKernelsAvailable(); // the keyed sampler is a Metal kernel
+}
+
 pub fn initWithOptions(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -105,7 +109,7 @@ pub fn initWithOptions(
         xfm.suppress_mask;
     // MLX_SERVE_KEYED_SAMPLING: every clean sampled request keyed, not only a row-exact trunk's; DSpark's stochastic
     // arm then takes the serial verdict (spec/dspark.zig `serialVerdict`).
-    sampling.keyed = (xfm.config.rowExactDecode() or (env.on(.MLX_SERVE_KEYED_SAMPLING) and !sampling.shapesLogits())) and mlx.metalKernelsAvailable(); // the keyed sampler is a Metal kernel
+    sampling.keyed = requestKeyed(&xfm.config, sampling);
     sampling.position_base = pickLookupPromptSource(prompt_ids, options_in.lookup_prompt).len;
     // Spec drafts and verify rows share the serial sampler's keys, so an
     // unseeded sampled request gets its own random seed.
@@ -366,6 +370,7 @@ pub fn initWithOptions(
     // freshly forwarded tail (`base_pos = ssm_cp_offset`) — sliding-
     // window semantics, same rule as the MTP history.
     const dflash_active = options.dflash_enabled and options.dflash != null;
+    if (dflash_active and options.dflash.?.dmtp != null and !mtp_active) return error.DmtpNeedsHead;
     var dflash_ctx: ?dflash_mod.DflashCtx = if (!dflash_active)
         null
     else if (options.dflash_ctx_restored) |restored| blk: {

@@ -196,10 +196,8 @@ pub fn conditionNoise(g: *Graph, d: *const Draft, noise: Array, mtp_hidden: Arra
     return g.concat(&.{ try g.sliceAxis(noise, 1, 0, Config.T1_SLOT), t1, try g.sliceAxis(noise, 1, Config.T1_SLOT + 1, len) }, 1);
 }
 
-pub fn blockIds(out: []i32, anchor: u32, t1: u32, mask_id: u32) void {
-    out[0] = @intCast(anchor);
-    out[1] = @intCast(t1);
-    for (out[2..]) |*v| v.* = @intCast(mask_id);
+pub fn maskIds(out: []i32, mask_id: u32) void {
+    for (out, 1..) |*v, i| v.* = @intCast(mask_id + i);
 }
 
 pub fn forwardBlock(
@@ -245,9 +243,24 @@ pub fn forwardBlock(
             attn_in = try g.adopt(prep.hidden);
             finish_dyn = try g.adopt(prep.finish_dyn);
         }
-        const q = try heads(&g, try lin(&g, &lw.q, attn_in), cfg.num_attention_heads, cfg.head_dim, lw.q_norm, cfg.rms_norm_eps, dm.rotary_dims, cfg.rope_theta, anchor_pos);
-        const bk = try heads(&g, try lin(&g, &lw.k, attn_in), cfg.num_key_value_heads, cfg.head_dim, lw.k_norm, cfg.rms_norm_eps, dm.rotary_dims, cfg.rope_theta, anchor_pos);
-        const bv = try heads(&g, try lin(&g, &lw.v, attn_in), cfg.num_key_value_heads, cfg.head_dim, null, cfg.rms_norm_eps, dm.rotary_dims, cfg.rope_theta, anchor_pos);
+        const q_dim: c_int = @intCast(cfg.num_attention_heads * cfg.head_dim);
+        const kv_dim: c_int = @intCast(cfg.num_key_value_heads * cfg.head_dim);
+        var q_raw: Array = undefined;
+        var k_raw: Array = undefined;
+        var v_raw: Array = undefined;
+        if (lw.qkv) |*fused| {
+            const all = try lin(&g, fused, attn_in);
+            q_raw = try g.sliceAxis(all, 2, 0, q_dim);
+            k_raw = try g.sliceAxis(all, 2, q_dim, q_dim + kv_dim);
+            v_raw = try g.sliceAxis(all, 2, q_dim + kv_dim, q_dim + 2 * kv_dim);
+        } else {
+            q_raw = try lin(&g, &lw.q, attn_in);
+            k_raw = try lin(&g, &lw.k, attn_in);
+            v_raw = try lin(&g, &lw.v, attn_in);
+        }
+        const q = try heads(&g, q_raw, cfg.num_attention_heads, cfg.head_dim, lw.q_norm, cfg.rms_norm_eps, dm.rotary_dims, cfg.rope_theta, anchor_pos);
+        const bk = try heads(&g, k_raw, cfg.num_key_value_heads, cfg.head_dim, lw.k_norm, cfg.rms_norm_eps, dm.rotary_dims, cfg.rope_theta, anchor_pos);
+        const bv = try heads(&g, v_raw, cfg.num_key_value_heads, cfg.head_dim, null, cfg.rms_norm_eps, dm.rotary_dims, cfg.rope_theta, anchor_pos);
 
         const view = try ctx.cache.update(@intCast(li), bk, bv, s, 0);
         const skip: usize = if (lw.layer_type == .sliding_attention) swa_skip else 0;
@@ -272,7 +285,18 @@ pub fn forwardBlock(
             mlp_in = try g.adopt(prep.hidden);
             mlp_dyn = try g.adopt(prep.finish_dyn);
         }
-        const act = try g.adopt(try dflash.swiglu(try lin(&g, &lw.gate, mlp_in), try lin(&g, &lw.up, mlp_in), s));
+        var gate_raw: Array = undefined;
+        var up_raw: Array = undefined;
+        if (lw.gate_up) |*fused| {
+            const inter: c_int = @intCast(cfg.intermediate_size);
+            const all = try lin(&g, fused, mlp_in);
+            gate_raw = try g.sliceAxis(all, 2, 0, inter);
+            up_raw = try g.sliceAxis(all, 2, inter, 2 * inter);
+        } else {
+            gate_raw = try lin(&g, &lw.gate, mlp_in);
+            up_raw = try lin(&g, &lw.up, mlp_in);
+        }
+        const act = try g.adopt(try dflash.swiglu(gate_raw, up_raw, s));
         var mlp_out = try lin(&g, &lw.down, act);
         if (lw.mlp_conv) |*cv| mlp_out = try g.adopt(try dflash.convFinish(cv, mlp_out, mlp_dyn.?, cfg.conv_group_size, s));
         x = try combine(&g, &dl.mlp, x, m.normed, try clip(&g, mlp_out, dm.clip_mlp), hc, hidden);
@@ -281,4 +305,10 @@ pub fn forwardBlock(
     try ctx.cache.truncate(ctx_len, s);
     const last = try mix(&g, &d.final, x, hc, hidden, cfg.rms_norm_eps);
     return g.escape(last.mixed);
+}
+
+test "dmtp: the suffix slots carry consecutive mask ids after the released base" {
+    var ids: [6]i32 = undefined;
+    maskIds(&ids, 248280);
+    try std.testing.expectEqualSlices(i32, &.{ 248281, 248282, 248283, 248284, 248285, 248286 }, &ids);
 }

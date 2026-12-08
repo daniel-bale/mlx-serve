@@ -43,6 +43,7 @@ const simd_qmm = @import("../../../../sdk/blocks/qmm/simd_qmm.zig");
 const lane_qmm = @import("../../../../sdk/blocks/qmm/lane_qmm.zig");
 const ane_mod = @import("../../../../sdk/ane/offload.zig");
 const lilicorr_mod = @import("lilicorr.zig");
+const MAX_ROUND_DRAFTS = @import("../mtp_head_ref.zig").MAX_ROUND_DRAFTS;
 const dmtp_config = @import("dmtp_config.zig");
 const dmtp_mod = @import("dmtp.zig");
 const qmatmulBits = @import("../../../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
@@ -444,6 +445,7 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
     const has_val_scale = if (contract.get("attention_value_scale")) |v| v != .null else false;
     const dmtp = try dmtp_config.parse(contract, head_dim, declared_block);
     if (dmtp != null and !env.on(.MLX_SERVE_DMTP)) return error.UnsupportedDflashAttention;
+    if (dmtp) |d| if (d.scored_slots + 1 > MAX_ROUND_DRAFTS) return error.UnsupportedDmtpContract;
     if ((partial != 1.0 and dmtp == null) or swa_sinks or has_val_scale) return error.UnsupportedDflashAttention;
 
     const lt_val = root.get("layer_types") orelse return error.IncompleteDflashConfig;

@@ -42,6 +42,7 @@ const Slot = @import("slot.zig").Slot;
 const dflashGateMinimum = @import("spec/dflash_gate.zig").dflashGateMinimum;
 const specInitWiring = @import("spec/wiring.zig").specInitWiring;
 const dmtpWiring = @import("spec/wiring.zig").dmtpWiring;
+const dmtpState = @import("spec/wiring.zig").dmtpState;
 const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
 const scheduler_mod = @import("scheduler.zig");
 const intree = @import("plugin/intree.zig");
@@ -263,14 +264,16 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         slot.dflash != null,
         slot.enable_pld,
     );
-    const wiring = dmtpWiring(
-        spec_wiring,
+    const dmtp_state = dmtpState(
         slot.dflash != null and slot.dflash.?.dmtp != null,
-        sampling.temperature <= 0.01 and !sampling.penalized(),
+        slot.enable_drafter,
         slot.enable_mtp,
         slot.mtp != null,
         !owns_module_state or module_spec_rollback,
+        sampling.temperature > 0.01 and generate_mod.Generator.requestKeyed(&slot.model.transformer.?.config, sampling),
     );
+    const wiring = dmtpWiring(spec_wiring, dmtp_state);
+    if (dmtp_state != .no_draft) log.info("[dmtp] state={s}\n", .{@tagName(dmtp_state)});
     const use_mtp = wiring.use_mtp;
     const use_drafter = wiring.use_drafter;
     const use_dflash = wiring.use_dflash;

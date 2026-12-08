@@ -31,6 +31,7 @@ const requestProfile = @import("../sampling.zig").requestProfile;
 const defaultEnableMtp = @import("../request_options.zig").defaultEnableMtp;
 const dsv4DraftStages = @import("../request_options.zig").dsv4DraftStages;
 const mtpCapable = @import("../request_options.zig").mtpCapable;
+const retainsHead = @import("../request_options.zig").retainsHead;
 const admitMtpForCtx = @import("../request_options.zig").admitMtpForCtx;
 const getTimeoutNs = @import("../../http/server.zig").getTimeoutNs;
 const decodeTokens = @import("../tokenize.zig").decodeTokens;
@@ -938,8 +939,8 @@ fn handleResponsesInner(
             .dflash = if (stream_mode == .drafter) lm.dflash else null,
             .drafter_block_size = lm.drafter_block_size,
             .allow_batch_mtp = allow_batch_mtp,
-            .enable_mtp = stream_mode == .mtp,
-            .mtp = if (stream_mode == .mtp) lm.mtp else null,
+            .enable_mtp = stream_mode == .mtp or retainsHead(lm, stream_mode == .drafter, enable_mtp_resp),
+            .mtp = if (stream_mode == .mtp or retainsHead(lm, stream_mode == .drafter, enable_mtp_resp)) lm.mtp else null,
             .mtp_depth = lm.mtp_depth,
             .vision_embeddings = slot_ve_resp,
             .media = mm.media,
@@ -1271,7 +1272,7 @@ fn handleResponsesInner(
         // Non-streaming Responses: `requestSpecModes` (DFlash > MTP > drafter
         // > PLD) so /v1/responses gets the same speedup as /v1/chat/completions.
         const spec = requestSpecModes(enable_pld_resp, enable_drafter_resp, enable_mtp_resp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), 0, requestHasCompany());
-        const use_mtp = spec.use_mtp;
+        const use_mtp = spec.use_mtp or retainsHead(lm, spec.use_drafter, enable_mtp_resp);
         const use_drafter = spec.use_drafter;
         const use_pld = spec.use_pld;
         // Transfer vision ownership into the slot.

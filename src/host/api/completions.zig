@@ -27,6 +27,7 @@ const requestProfile = @import("sampling.zig").requestProfile;
 const defaultEnableMtp = @import("request_options.zig").defaultEnableMtp;
 const dsv4DraftStages = @import("request_options.zig").dsv4DraftStages;
 const mtpCapable = @import("request_options.zig").mtpCapable;
+const retainsHead = @import("request_options.zig").retainsHead;
 const admitMtpForCtx = @import("request_options.zig").admitMtpForCtx;
 const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
 const decodeTokens = @import("tokenize.zig").decodeTokens;
@@ -433,7 +434,7 @@ fn handleNonStreamingCompletion(
     // logprobs needs every step's own distribution, so it disables speculation
     // here exactly as it does on chat.
     const spec = requestSpecModes(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), logprobs_n, requestHasCompany());
-    const use_mtp = spec.use_mtp;
+    const use_mtp = spec.use_mtp or retainsHead(lm, spec.use_drafter, enable_mtp);
     const use_drafter = spec.use_drafter;
     const use_pld = spec.use_pld;
 
@@ -564,8 +565,8 @@ fn handleStreamingCompletion(
         .dflash = if (stream_mode == .drafter) lm.dflash else null,
         .drafter_block_size = lm.drafter_block_size,
         .allow_batch_mtp = allow_batch_mtp,
-        .enable_mtp = stream_mode == .mtp,
-        .mtp = if (stream_mode == .mtp) lm.mtp else null,
+        .enable_mtp = stream_mode == .mtp or retainsHead(lm, stream_mode == .drafter, enable_mtp),
+        .mtp = if (stream_mode == .mtp or retainsHead(lm, stream_mode == .drafter, enable_mtp)) lm.mtp else null,
         .mtp_depth = lm.mtp_depth,
         .pld_draft_len = http_server.serverState().server_config.default_pld_draft_len,
         .pld_key_len = http_server.serverState().server_config.default_pld_key_len,

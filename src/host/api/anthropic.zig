@@ -32,6 +32,7 @@ const requestProfile = @import("sampling.zig").requestProfile;
 const defaultEnableMtp = @import("request_options.zig").defaultEnableMtp;
 const dsv4DraftStages = @import("request_options.zig").dsv4DraftStages;
 const mtpCapable = @import("request_options.zig").mtpCapable;
+const retainsHead = @import("request_options.zig").retainsHead;
 const admitMtpForCtx = @import("request_options.zig").admitMtpForCtx;
 const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
 const promptOpensThink = @import("../chat/reasoning/request.zig").promptOpensThink;
@@ -937,7 +938,7 @@ fn handleAnthropicNonStreaming(
     // Speculative decoding dispatch — same `requestSpecModes` as
     // chat-completions (DFlash > MTP > drafter > PLD).
     const spec = requestSpecModes(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), 0, requestHasCompany());
-    const use_mtp = spec.use_mtp;
+    const use_mtp = spec.use_mtp or retainsHead(lm, spec.use_drafter, enable_mtp);
     const use_drafter = spec.use_drafter;
     const use_pld = spec.use_pld;
 

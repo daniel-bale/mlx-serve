@@ -256,6 +256,10 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
         // A released module head is another slot's to read now; the history stopped
         // growing at the switch anyway.
         if (gen_ptr.mtpModuleHeadReleased()) break :blk null;
+        if (gen_ptr.dmtp_round) gen_ptr.mtpApplyStash() catch |err| {
+            log.warn("[hot-cache] dmtp head history apply failed: {s} — not committed\n", .{@errorName(err)});
+            break :blk null;
+        };
         const committed = gen_ptr.mtpCommittedHistoryLen();
         if (committed == 0) break :blk null;
         if (gen_ptr.has_last_hidden and gen_ptr.mtp_position_base + committed + 1 == total_len) {

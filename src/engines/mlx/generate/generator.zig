@@ -235,6 +235,7 @@ pub const Generator = struct {
     dflash_pol: ?DflashPol = null,
     /// Every DFlash round drafts its first token with the MTP head (`spec/dmtp_round.zig`).
     dmtp_round: bool = false,
+    dmtp_stats: @import("../spec/dmtp_stats.zig").DmtpStats = .{},
     /// Stats: rounds drafted from the context (no assistant forward), the tokens they proposed and the ones kept.
     dflash_copies: u64 = 0,
     /// Recall grafts: copy rounds whose draft came from the persistent record.
@@ -554,6 +555,7 @@ pub const Generator = struct {
     pub const dsparkArmFor = @import("../spec/dspark.zig").dsparkArmFor;
     pub const dsparkEnabled = @import("../spec/dspark.zig").dsparkEnabled;
     pub const initWithOptions = @import("init.zig").initWithOptions;
+    pub const requestKeyed = @import("init.zig").requestKeyed;
 
     /// Return the prefill's parked transients once, at the handover to decode.
     /// Shares `advanceStep`'s clock: a clear here is a clear, so the decode
