@@ -1,5 +1,6 @@
 //! Generator.mtpRoundFinish: committing an MTP round.
 const std = @import("std");
+const ssmHasStateCapture = @import("../../ssm/entry.zig").ssmHasStateCapture;
 const mlx = @import("../../../../mlx/ffi.zig");
 const transformer_mod = @import("../../transformer.zig");
 const log = @import("../../../../sdk/util/log.zig");
@@ -561,7 +562,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     new_hidden = .{ .ctx = null };
 
     const gdn_captured = if (self.ctx.ssm_entries) |entries|
-        entries.len > 0 and entries[0].spec_state_seq.ctx != null
+        entries.len > 0 and ssmHasStateCapture(&entries[0])
     else
         false;
 

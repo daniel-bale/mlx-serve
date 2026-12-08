@@ -97,16 +97,18 @@ fn writeLayer(p: *Pack, comptime L: []const u8, li: usize, full: bool, with_ple:
     try p.hcBlock(L ++ ".attn_hyper_connection", .{li}, true);
     try p.hcBlock(L ++ ".mlp_hyper_connection", .{li}, true);
     if (!full) {
-        const conv = 2 * hk * dk + hv * dv;
+        const kd: usize = if (opts.wide_gdn) 128 else dk;
+        const vd: usize = if (opts.wide_gdn) 128 else dv;
+        const conv = 2 * hk * kd + hv * vd;
         try p.t.rand(L ++ ".linear_attn.A_log", .{li}, &.{hv}, .BF16, 0.5);
         try p.t.rand(L ++ ".linear_attn.dt_bias", .{li}, &.{hv}, .BF16, 0.5);
         try p.t.rand(L ++ ".linear_attn.conv1d.weight", .{li}, &.{ conv, 4, 1 }, .BF16, 0.3);
-        try p.t.fill(L ++ ".linear_attn.norm.weight", .{li}, &.{dv}, .BF16, 1.0);
+        try p.t.fill(L ++ ".linear_attn.norm.weight", .{li}, &.{vd}, .BF16, 1.0);
         try p.proj(L ++ ".linear_attn.in_proj_qkv", .{li}, &.{}, conv, hidden, 0.1);
-        try p.proj(L ++ ".linear_attn.in_proj_z", .{li}, &.{}, hv * dv, hidden, 0.1);
+        try p.proj(L ++ ".linear_attn.in_proj_z", .{li}, &.{}, hv * vd, hidden, 0.1);
         try p.proj(L ++ ".linear_attn.in_proj_a", .{li}, &.{}, hv, hidden, 0.1);
         try p.proj(L ++ ".linear_attn.in_proj_b", .{li}, &.{}, hv, hidden, 0.1);
-        try p.proj(L ++ ".linear_attn.out_proj", .{li}, &.{}, hidden, hv * dv, 0.1);
+        try p.proj(L ++ ".linear_attn.out_proj", .{li}, &.{}, hidden, hv * vd, 0.1);
     } else {
         try p.proj(L ++ ".self_attn.q_proj", .{li}, &.{}, heads * head_dim * 2, hidden, 0.1);
         try p.proj(L ++ ".self_attn.k_proj", .{li}, &.{}, kv_heads * head_dim, hidden, 0.1);
@@ -160,6 +162,7 @@ pub const Opts = struct {
     gate_expert_scale: ?f32 = null,
     /// Dense Qwen4 (`dense_config_json`): a dense MLP on every layer and the head, no PLE, no n-gram table.
     dense: bool = false,
+    wide_gdn: bool = false,
 };
 
 /// The image placeholder of a `vision` pack.
@@ -184,6 +187,7 @@ pub fn filesWith(a: std.mem.Allocator, seed: u64, precision: Precision, opts: Op
     try p.hcBlock(M ++ ".hyper_connection_mixer", .{}, false);
     try writeLayer(&p, M ++ ".layers.{d}", 0, true, false, opts);
     var cfg: []const u8 = if (opts.dense) dense_config_json else config_json;
+    if (opts.wide_gdn) cfg = try std.mem.replaceOwned(u8, a, cfg, "\"linear_key_head_dim\":32,\"linear_value_head_dim\":32", "\"linear_key_head_dim\":128,\"linear_value_head_dim\":128");
     if (opts.vision) {
         const rope = try std.mem.replaceOwned(u8, a, cfg, "\"partial_rotary_factor\":0.25}", "\"partial_rotary_factor\":0.25,\"mrope_section\":[2,1,1],\"mrope_interleaved\":true}");
         cfg = try std.mem.concat(a, u8, &.{ "{\"image_token_id\":120,\"video_token_id\":123,\"vision_start_token_id\":121,\"vision_end_token_id\":122,\"vision_config\":{\"depth\":2,\"hidden_size\":32,\"num_heads\":2,\"intermediate_size\":64,\"patch_size\":16,\"out_hidden_size\":64},", rope[1..] });

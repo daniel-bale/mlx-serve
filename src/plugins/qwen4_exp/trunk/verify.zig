@@ -223,6 +223,9 @@ pub fn forwardRowAxisVerify(
     const outer_group_rows = verify_projection.verify_group_rows;
     verify_projection.verify_group_rows = token_rows.len;
     defer verify_projection.verify_group_rows = outer_group_rows;
+    const outer_grouped = self.spec_capture_grouped;
+    self.spec_capture_grouped = outer_grouped or token_rows.len > 1;
+    defer self.spec_capture_grouped = outer_grouped;
     if (token_rows.len > 1 and !layered.row_axis_verify_logged) {
         layered.row_axis_verify_logged = true;
         log.info("[batched] row-axis mtp verify engaged (slots={d}, width={d})\n", .{ token_rows.len, mlx.getShape(token_rows[0])[1] });

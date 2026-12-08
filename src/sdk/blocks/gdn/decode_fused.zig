@@ -62,6 +62,13 @@ pub fn gdnVerifyFoldEnabled() bool {
     return gdn_verify_fold_override orelse true;
 }
 
+pub var gdn_verify_record_engaged: bool = false;
+pub var gdn_verify_record_override: ?bool = null;
+var gdn_verify_record_env: ?bool = null;
+pub fn gdnVerifyRecordEnabled() bool {
+    return gdn_verify_record_override orelse env.onCached(&gdn_verify_record_env, .MLX_SERVE_GDN_COMPACT_VERIFY);
+}
+
 /// S=1 decode on packs without a Hadamard rotation: gdn_decode.recur then the norm-gate.
 pub fn gdnDecodeRecurEnabled() bool {
     return gdnDecodeFusedEnabled();

@@ -1,5 +1,6 @@
 //! Prompt-lookup decoding (PLD) rounds.
 const std = @import("std");
+const ssmHasStateCapture = @import("../ssm/entry.zig").ssmHasStateCapture;
 const mlx = @import("../../../mlx/ffi.zig");
 const transformer_mod = @import("../transformer.zig");
 const log = @import("../../../sdk/util/log.zig");
@@ -317,15 +318,18 @@ pub fn nextPld(
     // partial accept can roll back without a re-forward. Self-detecting:
     // only GatedDeltaNet layers actually populate `spec_state_seq`, so
     // pure-attention / Mamba2 / LFM2 fall through to the snapshot fallback.
-    self.ctx.capture_ssm_seq = self.ctx.ssm_entries != null;
-    var verify_logits = try xfm.forwardWith(&self.ctx, verify_input);
-    errdefer _ = mlx.mlx_array_free(verify_logits);
-    self.ctx.capture_ssm_seq = false;
     // Always free the transient capture buffers before returning, however
     // we exit this round (full accept, partial accept, or error).
     defer if (self.ctx.ssm_entries) |entries| {
         for (entries) |*entry| transformer_mod.ssmFreeSpecCapture(entry);
     };
+    self.ctx.capture_ssm_seq = self.ctx.ssm_entries != null;
+    var verify_logits = xfm.forwardWith(&self.ctx, verify_input) catch |e| {
+        self.ctx.capture_ssm_seq = false;
+        return e;
+    };
+    errdefer _ = mlx.mlx_array_free(verify_logits);
+    self.ctx.capture_ssm_seq = false;
     // verify_logits shape [1, 1+m, V]. Sliced and freed below.
     self.pld_attempted += 1;
 
@@ -443,7 +447,7 @@ pub fn nextPld(
         // proven restore + re-forward fallback below. Byte-identical either
         // way (pinned by tests/test_pld_equivalence.sh).
         const gdn_captured = if (self.ctx.ssm_entries) |entries|
-            entries.len > 0 and entries[0].spec_state_seq.ctx != null
+            entries.len > 0 and ssmHasStateCapture(&entries[0])
         else
             false;
 

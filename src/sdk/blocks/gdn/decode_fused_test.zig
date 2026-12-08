@@ -1748,3 +1748,121 @@ test "Metal-only kernels decline on a stream without them, so the MLX-op path ru
     defer _ = mlx.mlx_array_free(rotated);
     try mlx.check(mlx.mlx_array_eval(rotated));
 }
+
+test "gdn_decode.recurSeqFoldRecord: replaying any accepted prefix equals serial decode over it, and the window outputs equal the capturing fold's" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const s = mlx.gpuStream();
+    decode_fused.gdn_decode_fused_override = true;
+    defer decode_fused.gdn_decode_fused_override = null;
+    for ([_][2]c_int{ .{ 2, 8 }, .{ 16, 48 } }) |geo|
+        for ([_][2]mlx.mlx_dtype{ .{ .bfloat16, .bfloat16 }, .{ .float16, .float32 }, .{ .bfloat16, .float32 } }) |dts| {
+            var t: c_int = 2;
+            while (t <= gdn_decode.FOLD_MAX_SEQ) : (t += 1) try gdnDecodeRecordCase(s, dts[0], dts[1], geo[0], geo[1], t);
+        };
+}
+
+fn gdnDecodeRecordCase(s: mlx.mlx_stream, dt: mlx.mlx_dtype, st: mlx.mlx_dtype, hk: c_int, hv: c_int, t_len: c_int) !void {
+    var prng = std.Random.DefaultPrng.init(0xEC0 + @as(u64, @intCast(t_len * 131 + hv)));
+    const rnd = prng.random();
+    const dk: c_int = 128;
+    const dv: c_int = 128;
+    const c_dim: c_int = hk * dk * 2 + hv * dv;
+    const g = gdn_decode.Geometry{ .hk = hk, .hv = hv, .dk = dk, .dv = dv };
+
+    const q_scale = try scalarOf(1.0 / 128.0, dt, s);
+    defer _ = mlx.mlx_array_free(q_scale);
+    const k_scale = try scalarOf(@sqrt(1.0 / 128.0), dt, s);
+    defer _ = mlx.mlx_array_free(k_scale);
+    const A_log = try gdnParityRand(rnd, &[_]c_int{hv}, 1.0, dt, s);
+    defer _ = mlx.mlx_array_free(A_log);
+    const dt_bias = try gdnParityRand(rnd, &[_]c_int{hv}, 1.0, dt, s);
+    defer _ = mlx.mlx_array_free(dt_bias);
+    const qkv = try gdnParityRand(rnd, &[_]c_int{ 1, t_len, c_dim }, 1.0, dt, s);
+    defer _ = mlx.mlx_array_free(qkv);
+    const z = try gdnParityRand(rnd, &[_]c_int{ 1, t_len, hv * dv }, 4.0, dt, s);
+    defer _ = mlx.mlx_array_free(z);
+    const b_in = try gdnParityRand(rnd, &[_]c_int{ 1, t_len, hv }, 16.0, dt, s);
+    defer _ = mlx.mlx_array_free(b_in);
+    const a_in = try gdnParityRand(rnd, &[_]c_int{ 1, t_len, hv }, 16.0, dt, s);
+    defer _ = mlx.mlx_array_free(a_in);
+    const conv_state = try gdnParityRand(rnd, &[_]c_int{ 1, 3, c_dim }, 1.0, dt, s);
+    defer _ = mlx.mlx_array_free(conv_state);
+    const ssm_state = try gdnParityRand(rnd, &[_]c_int{ 1, hv, dv, dk }, 1.0, st, s);
+    defer _ = mlx.mlx_array_free(ssm_state);
+    const conv_w = try gdnParityRand(rnd, &[_]c_int{ c_dim, 4, 1 }, 1.0, dt, s);
+    defer _ = mlx.mlx_array_free(conv_w);
+    const norm_w = try gdnParityRand(rnd, &[_]c_int{dv}, 1.0, dt, s);
+    defer _ = mlx.mlx_array_free(norm_w);
+    const eps_arr = mlx.mlx_array_new_float(1e-6);
+    defer _ = mlx.mlx_array_free(eps_arr);
+    const in = gdn_decode.Inputs{ .qkv = qkv, .z = z, .a = a_in, .b = b_in, .conv_state = conv_state, .ssm_state = ssm_state, .conv_w = conv_w, .A_log = A_log, .dt_bias = dt_bias, .q_scale = q_scale, .k_scale = k_scale, .norm_w = norm_w, .eps = eps_arr, .signs = .{ .ctx = null } };
+
+    var flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat);
+    try mlx.check(mlx.mlx_reshape(&flat, ssm_state, &[_]c_int{ hv, dv, dk }, 3, s));
+    var unshaped = in;
+    unshaped.ssm_state = flat;
+    try std.testing.expect(try gdn_decode.recurSeqFoldRecord(g, t_len, unshaped, false, s) == null);
+
+    const cap = (try gdn_decode.recurSeqFold(g, t_len, in, false, s)) orelse {
+        if (gdn_decode.foldDeclined(t_len)) return error.SkipZigTest;
+        return error.FoldDeclined;
+    };
+    defer inline for (.{ cap.gated, cap.conv_state, cap.ssm_state, cap.state_seq, cap.conv_input }) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const rec = (try gdn_decode.recurSeqFoldRecord(g, t_len, in, false, s)) orelse return error.RecordDeclined;
+    defer inline for (.{ rec.gated, rec.conv_state, rec.ssm_state, rec.conv_input, rec.prework.k, rec.prework.v, rec.prework.gb }) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    try std.testing.expect(!mlx.arrayIsAvailable(cap.gated) and !mlx.arrayIsAvailable(rec.gated));
+    try std.testing.expect(rec.state_seq.ctx == null);
+    try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(cap.gated, rec.gated, s));
+    try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(cap.conv_state, rec.conv_state, s));
+    try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(cap.ssm_state, rec.ssm_state, s));
+    try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(cap.conv_input, rec.conv_input, s));
+
+    var k: c_int = 0;
+    while (k < t_len) : (k += 1) {
+        const n = k + 1;
+        var rows: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+        defer for (rows) |r| {
+            _ = mlx.mlx_array_free(r);
+        };
+        for ([_]mlx.mlx_array{ qkv, a_in, b_in }, &rows) |src, *dst| {
+            const w = mlx.getShape(src)[2];
+            try mlx.check(mlx.mlx_slice(dst, src, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, n, w }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        }
+        var serial = in;
+        serial.qkv = rows[0];
+        serial.a = rows[1];
+        serial.b = rows[2];
+        var want_state: mlx.mlx_array = undefined;
+        var want_conv: mlx.mlx_array = undefined;
+        var want_extra: [2]mlx.mlx_array = .{ .{ .ctx = null }, .{ .ctx = null } };
+        if (n == 1) {
+            const r = (try gdn_decode.recur(g, serial, s)) orelse return error.ChainDeclined;
+            want_state = r.ssm_state;
+            want_conv = r.conv_state;
+            want_extra = .{ r.y, .{ .ctx = null } };
+        } else {
+            const r = (try gdn_decode.recurSeq(g, n, serial, s)) orelse return error.ChainDeclined;
+            want_state = r.ssm_state;
+            want_conv = r.conv_state;
+            want_extra = .{ r.y, r.state_seq };
+        }
+        defer for ([_]mlx.mlx_array{ want_state, want_conv, want_extra[0], want_extra[1] }) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        var path: [gdn_decode.MAX_SEQ]i32 = undefined;
+        for (path[0..@intCast(n)], 0..) |*row, i| row.* = @intCast(i);
+        const got = (try gdn_decode.replay(g, ssm_state, rec.prework, path[0..@intCast(n)], rec.conv_input, .{ 1 + k, 2 + k, 3 + k }, s)) orelse return error.ReplayDeclined;
+        defer inline for (.{ got.ssm_state, got.conv_state }) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(want_state, got.ssm_state, s));
+        try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(want_conv, got.conv_state, s));
+    }
+}

@@ -17,6 +17,9 @@ const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
 const SSMCacheEntry = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
 const nextSsmMemberGen = @import("../../engines/mlx/ssm/group.zig").nextSsmMemberGen;
 const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
+const decode_fused = @import("../../sdk/blocks/gdn/decode_fused.zig");
+const entry_mod = @import("../../engines/mlx/ssm/entry.zig");
+const ssm_group = @import("../../engines/mlx/ssm/group.zig");
 const q4 = @import("plugin.zig");
 const fixture = @import("fixture.zig");
 const Oracle = @import("oracle_test.zig").Oracle;
@@ -767,5 +770,92 @@ test "qwen4_exp plugin: DFlash next_layer_mix capture fills every slot including
     for (cap_bound, cap_with_logits) |a_drop, a_keep| {
         try testing.expect(a_keep.ctx != null);
         try testing.expectEqual(@as(f32, 0.0), try relErr(.{ .ctx = a_drop.ctx }, .{ .ctx = a_keep.ctx }));
+    }
+}
+
+test "qwen4_exp plugin: a one-slot batched verify rolled back at partial acceptance continues as serial decode" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    decode_fused.gdn_verify_record_override = true;
+    defer decode_fused.gdn_verify_record_override = null;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const t = try Twin.open(try fixture.filesWith(arena.allocator(), 61, .bf16, .{ .wide_gdn = true }));
+    defer t.close();
+    const s = mlx.gpuStream();
+    const layers = t.cfg.num_hidden_layers;
+    const prompt = [_]u32{ 3, 17, 42, 9, 7, 25, 1 };
+    const rows = [_]u32{ 8, 55, 12, 61, 20, 33, 90, 4 };
+    const accepted: u32 = 2;
+    const kept = accepted + 1;
+    var a = try Caches.init(layers);
+    defer a.deinit(t.inner());
+    var b = try Caches.init(layers);
+    defer b.deinit(t.inner());
+    for ([_]*Caches{ &a, &b }) |c| {
+        var out: abi.ForwardOut = .{};
+        _ = mlx.mlx_array_free(try t.plugin(c, 0, .prefill, &prompt, &out, false));
+    }
+
+    const kv_step = a.kv.step;
+    const ids = Twin.ids(&rows);
+    defer _ = mlx.mlx_array_free(ids);
+    const h = [_]abi.Handle{a.handle()};
+    var vout: abi.ForwardOut = .{};
+    const v = q4.table.forward(t.m, &.{
+        .mode = .batched_rows,
+        .rows = rows.len,
+        .tokens = .{},
+        .ids = .{ .ctx = ids.ctx },
+        .positions = .of(&.{a.pos}),
+        .caches = .of(&h),
+        .cache_ops = &engine_cache_ops.ops,
+    }, &vout);
+    try testing.expect(v.isOk());
+    _ = mlx.mlx_array_free(.{ .ctx = vout.logits.ctx });
+    _ = mlx.mlx_array_free(.{ .ctx = vout.hidden.ctx });
+
+    var linear: usize = 0;
+    for (a.ssm) |*e| {
+        if (e.ssm_state.ctx == null and e.spec_state_seq.ctx == null and e.spec_state_in.ctx == null) continue;
+        try testing.expect(entry_mod.ssmHasStateCapture(e));
+        linear += 1;
+    }
+    try testing.expect(linear > 0);
+
+    try a.kv.truncate(a.pos + kept, s);
+    a.kv.step = kv_step;
+    for (a.ssm) |*e| try entry_mod.ssmRollbackFromCapture(e, accepted, rows.len, s);
+    for (a.ssm) |*e| entry_mod.ssmFreeSpecCapture(e);
+    a.pos += kept;
+
+    for (rows[0..kept]) |tok| {
+        var out: abi.ForwardOut = .{};
+        _ = mlx.mlx_array_free(try t.plugin(&b, b.pos, .decode, &.{tok}, &out, false));
+    }
+    for (a.ssm, b.ssm) |*ea, *eb| {
+        if (eb.ssm_state.ctx == null) continue;
+        const live_conv = if (ea.group) |g| g.layers[ea.group_layer].conv_state else ea.conv_state;
+        const live_ssm = if (ea.group) |g| g.layers[ea.group_layer].ssm_state else ea.ssm_state;
+        const conv = try ssm_group.ssmMaterializeLive(s, ea, live_conv);
+        defer _ = mlx.mlx_array_free(conv);
+        const state = try ssm_group.ssmMaterializeLive(s, ea, live_ssm);
+        defer _ = mlx.mlx_array_free(state);
+        try testing.expect(try relErr(conv, eb.conv_state) < 2e-2);
+        try testing.expect(try relErr(state, eb.ssm_state) < 2e-2);
+    }
+
+    var ao: abi.ForwardOut = .{};
+    const got = try t.plugin(&a, a.pos, .decode, &.{70}, &ao, false);
+    defer _ = mlx.mlx_array_free(got);
+    var bo: abi.ForwardOut = .{};
+    const want = try t.plugin(&b, b.pos, .decode, &.{70}, &bo, false);
+    defer _ = mlx.mlx_array_free(want);
+    const logits_err = try relErr(got, want);
+    try testing.expect(logits_err < 2e-2);
+    for (a.ssm, b.ssm) |*ea, *eb| {
+        if (eb.ssm_state.ctx == null) continue;
+        const state_err = try relErr(ea.ssm_state, eb.ssm_state);
+        const conv_err = try relErr(ea.conv_state, eb.conv_state);
+        try testing.expect(state_err < 2e-2 and conv_err < 2e-2);
     }
 }

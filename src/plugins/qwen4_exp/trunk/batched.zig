@@ -48,6 +48,9 @@ pub fn forwardMoeBatchedVerify(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []c
         verify_rows_logged = rows;
         log.info("[batched] gdn batched verify engaged (slots={d}, width={d})\n", .{ ctxs.len, width });
     }
+    const outer_grouped = self.spec_capture_grouped;
+    self.spec_capture_grouped = true;
+    defer self.spec_capture_grouped = outer_grouped;
     return self.forwardMoeBatchedRows(token_arr, ctxs, rope_offsets, true, hidden_last, hidden_all);
 }
 

@@ -31,6 +31,8 @@ const ssmRollbackFromCapture = @import("../../engines/mlx/ssm/entry.zig").ssmRol
 const nextSsmMemberGen = @import("../../engines/mlx/ssm/group.zig").nextSsmMemberGen;
 const ssmLiveAux = @import("../../engines/mlx/ssm/group.zig").ssmLiveAux;
 const Trunk = @import("trunk.zig").Trunk;
+const LinearAttnWeights = @import("../../sdk/blocks/gdn/gated_delta_net.zig").LinearAttnWeights;
+const decode_fused = @import("../../sdk/blocks/gdn/decode_fused.zig");
 const attn256RandBf16 = @import("../../sdk/blocks/attention/attn256.zig").attn256RandBf16;
 const verifyLmHeadProjection = @import("../../sdk/blocks/linear/verify_projection.zig").verifyLmHeadProjection;
 const moeRouterFusedEnabled = @import("../../sdk/blocks/moe/router_kernel.zig").moeRouterFusedEnabled;
@@ -145,7 +147,10 @@ pub fn forwardQwen4VerifyRows(
     }
 
     self.spec_capture_ssm = true;
+    const outer_grouped = self.spec_capture_grouped;
+    self.spec_capture_grouped = true;
     defer self.spec_capture_ssm = false;
+    defer self.spec_capture_grouped = outer_grouped;
     for (0..layerCap(cfg.num_hidden_layers)) |layer_idx| {
         const layer = &layers[layer_idx];
         var group_projection = true;
@@ -2440,4 +2445,111 @@ test "qwen4 decode ladder: batched N=2 decode fills the PLE leaf first, logits a
             }
         }
     }
+}
+
+test "qwen4 GDN trunk: a compact verify record rolled back to zero, partial and full acceptance leaves serial decode's state, conv window and next window" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    const hv: c_int = 8;
+    const conv_dim: c_int = 2 * 2 * 128 + hv * 128;
+    var prng = std.Random.DefaultPrng.init(0xAC0);
+    const rnd = prng.random();
+    const cfg = try model_mod.parseConfigFromJson(allocator,
+        \\{"model_type": "qwen4_exp", "text_config": {"hidden_size": 1, "ple_embed_dim": 16,
+        \\ "num_hidden_layers": 4, "full_attention_interval": 4, "ple_layer_ids": [1],
+        \\ "linear_num_key_heads": 2, "linear_num_value_heads": 8, "linear_key_head_dim": 128,
+        \\ "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4, "mamba_ssm_dtype": "float32"}}
+    );
+    var trunk = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = allocator, .config = cfg });
+    defer {
+        for ([_]?mlx.mlx_array{ trunk.gdn_ones_w, trunk.gdn_q_scale, trunk.gdn_k_scale, trunk.gdn_eps }) |o| if (o) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+    }
+    var w: [6]mlx.mlx_array = undefined;
+    for (&w, [_][]const c_int{ &.{ 1, conv_dim }, &.{ 1, hv * 128 }, &.{ 1, hv }, &.{ 1, hv }, &.{ conv_dim, 4, 1 }, &.{128} }) |*a, sh| a.* = try attn256RandBf16(rnd, sh, s);
+    const a_log = try attn256RandBf16(rnd, &.{8}, s);
+    const dt_bias = try attn256RandBf16(rnd, &.{8}, s);
+    const out_w = try attn256RandBf16(rnd, &.{ hv * 128, 1 }, s);
+    defer for ([_]mlx.mlx_array{ w[0], w[1], w[2], w[3], w[4], w[5], a_log, dt_bias, out_w }) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const none = mlx.mlx_array{ .ctx = null };
+    const la: LinearAttnWeights = .{ .qkv_w = w[0], .qkv_s = none, .qkv_b = none, .z_w = w[1], .z_s = none, .z_b = none, .a_w = w[2], .a_s = none, .a_b = none, .b_w = w[3], .b_s = none, .b_b = none, .conv1d_w = w[4], .A_log = a_log, .dt_bias = dt_bias, .norm_w = w[5], .out_w = out_w, .out_s = none, .out_b = none };
+    const x = try attn256RandBf16(rnd, &.{ 1, 20, 1 }, s);
+    defer _ = mlx.mlx_array_free(x);
+    const state = try attn256RandBf16(rnd, &.{ 1, 8, 128, 128 }, s);
+    defer _ = mlx.mlx_array_free(state);
+
+    decode_fused.gdn_verify_record_override = true;
+    defer decode_fused.gdn_verify_record_override = null;
+    const attn256MaxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    const Run = struct {
+        t: *Trunk,
+        la: *const LinearAttnWeights,
+        x: mlx.mlx_array,
+        fn entry(self: @This(), st: mlx.mlx_array, sm: mlx.mlx_stream) !SSMCacheEntry {
+            var e = SSMCacheEntry{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = true };
+            try mlx.check(mlx.mlx_zeros(&e.conv_state, &[_]c_int{ 1, 3, 2 * 2 * 128 + 8 * 128 }, 3, .bfloat16, sm));
+            try mlx.check(mlx.mlx_astype(&e.ssm_state, st, self.t.ssmStateDtype(), sm));
+            return e;
+        }
+        fn window(self: @This(), e: *SSMCacheEntry, from: c_int, width: c_int, sm: mlx.mlx_stream) !mlx.mlx_array {
+            var xw = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xw);
+            try mlx.check(mlx.mlx_slice(&xw, self.x, &[_]c_int{ 0, from, 0 }, 3, &[_]c_int{ 1, from + width, 1 }, 3, &[_]c_int{ 1, 1, 1 }, 3, sm));
+            return self.t.gatedDeltaNetProjected(xw, self.la, e, 0, 1, width, false, null, false);
+        }
+        fn free(e: *SSMCacheEntry) void {
+            for ([_]mlx.mlx_array{ e.conv_state, e.ssm_state, e.spec_state_seq, e.spec_conv_input, e.spec_state_in, e.spec_prework.k, e.spec_prework.v, e.spec_prework.gb }) |a| if (a.ctx != null) {
+                _ = mlx.mlx_array_free(a);
+            };
+        }
+    };
+    const run = Run{ .t = &trunk, .la = &la, .x = x };
+    var acc: u32 = 0;
+    while (acc <= 7) : (acc += 1) {
+        const kept: c_int = @intCast(acc + 1);
+        var rec = try run.entry(state, s);
+        defer Run.free(&rec);
+        trunk.spec_capture_ssm = true;
+        _ = mlx.mlx_array_free(try run.window(&rec, 0, 8, s));
+        trunk.spec_capture_ssm = false;
+        try testing.expect(rec.spec_state_seq.ctx == null);
+        try testing.expect(rec.spec_prework.k.ctx != null and rec.spec_state_in.ctx != null);
+        if (acc < 7) try ssmRollbackFromCapture(&rec, acc, 8, s);
+        ssmFreeSpecCapture(&rec);
+        try testing.expect(rec.spec_state_seq.ctx == null and rec.spec_state_in.ctx == null and rec.spec_prework.k.ctx == null and rec.spec_conv_input.ctx == null);
+
+        var ser = try run.entry(state, s);
+        defer Run.free(&ser);
+        var t: c_int = 0;
+        while (t < kept) : (t += 1) _ = mlx.mlx_array_free(try run.window(&ser, t, 1, s));
+
+        const step_rec = try run.window(&rec, kept, 1, s);
+        defer _ = mlx.mlx_array_free(step_rec);
+        const step_ser = try run.window(&ser, kept, 1, s);
+        defer _ = mlx.mlx_array_free(step_ser);
+        try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(step_ser, step_rec, s));
+        try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(ser.ssm_state, rec.ssm_state, s));
+        try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(ser.conv_state, rec.conv_state, s));
+
+        const next_rec = try run.window(&rec, kept + 1, 8, s);
+        defer _ = mlx.mlx_array_free(next_rec);
+        const next_ser = try run.window(&ser, kept + 1, 8, s);
+        defer _ = mlx.mlx_array_free(next_ser);
+        try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(next_ser, next_rec, s));
+        try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(ser.ssm_state, rec.ssm_state, s));
+    }
+
+    trunk.spec_capture_grouped = true;
+    defer trunk.spec_capture_grouped = false;
+    var dense = try run.entry(state, s);
+    defer Run.free(&dense);
+    trunk.spec_capture_ssm = true;
+    _ = mlx.mlx_array_free(try run.window(&dense, 0, 8, s));
+    trunk.spec_capture_ssm = false;
+    try testing.expect(dense.spec_state_seq.ctx != null and dense.spec_prework.k.ctx == null and dense.spec_state_in.ctx == null);
 }
