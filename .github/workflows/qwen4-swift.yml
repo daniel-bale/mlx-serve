@@ -21,6 +21,6 @@ jobs:
         working-directory: app
         run: |
           swift package resolve
-          bash ../scripts/patch-swatex-font-lookup.sh
+          bash ../scripts/patch-swatex-font-lookup.sh .build/checkouts/SwaTex
       - name: Run Swift tests
         run: bash app/test.sh
