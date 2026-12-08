@@ -3780,19 +3780,23 @@ pub const TinyFix = struct {
     /// `packed_codebooks` writes the selector codebooks 4-bit quantized, the
     /// shape a generic converter produces.
     pub fn writeAssistant2(io: std.Io, dir: std.Io.Dir, dir_path: []const u8, s: mlx.mlx_stream, packed_codebooks: bool) !void {
-        try dir.writeFile(io, .{ .sub_path = "config.json", .data = ASSISTANT2_CONFIG });
+        return writeAssistant2Sized(io, dir, dir_path, s, packed_codebooks, HIDDEN, VOCAB, ASSISTANT2_CONFIG);
+    }
+
+    pub fn writeAssistant2Sized(io: std.Io, dir: std.Io.Dir, dir_path: []const u8, s: mlx.mlx_stream, packed_codebooks: bool, hidden: usize, vocab: usize, config: []const u8) !void {
+        try dir.writeFile(io, .{ .sub_path = "config.json", .data = config });
         const st_path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/model.safetensors", .{dir_path}, 0);
         defer testing.allocator.free(st_path);
         const map = mlx.mlx_map_string_to_array_new();
         defer _ = mlx.mlx_map_string_to_array_free(map);
         const meta = mlx.mlx_map_string_to_string_new();
         defer _ = mlx.mlx_map_string_to_string_free(meta);
-        try putV1AssistantWeights(map, s, false, HIDDEN);
+        try putV1AssistantWeights(map, s, false, hidden);
 
         // Selector: codebooks ship SUFFIX-LESS, like the real checkpoint.
         if (packed_codebooks) {
             inline for (.{ "predecessor", "successor" }) |which| {
-                const dense = try bf16Arr(VOCAB, 32, 300, s);
+                const dense = try bf16Arr(vocab, 32, 300, s);
                 defer _ = mlx.mlx_array_free(dense);
                 var lin = try quantizeDense(dense, 4, 32, s);
                 defer lin.deinit();
@@ -3801,27 +3805,55 @@ pub const TinyFix = struct {
                 try put(map, "candidate_selector." ++ which ++ "_codebook.biases", lin.biases);
             }
         } else {
-            try putW(map, "candidate_selector.predecessor_codebook", VOCAB, SEL_RANK, 300, s);
-            try putW(map, "candidate_selector.successor_codebook", VOCAB, SEL_RANK, 301, s);
+            try putW(map, "candidate_selector.predecessor_codebook", vocab, SEL_RANK, 300, s);
+            try putW(map, "candidate_selector.successor_codebook", vocab, SEL_RANK, 301, s);
         }
-        try putW(map, "candidate_selector.hidden_projection.weight", SEL_RANK, HIDDEN, 302, s);
+        try putW(map, "candidate_selector.hidden_projection.weight", SEL_RANK, hidden, 302, s);
 
         // Dynamic convs per layer: base [2, ksize, H] + projection
         // [2*ksize*groups, H].
-        const groups = HIDDEN / CONV_GS;
+        const groups = hidden / CONV_GS;
         var key_buf: [128]u8 = undefined;
         var li: usize = 0;
         while (li < ASSISTANT_LAYERS) : (li += 1) {
             inline for (.{ "attention_conv", "mlp_conv" }) |which| {
-                const base_shape = [_]c_int{ 2, CONV_K, HIDDEN };
+                const base_shape = [_]c_int{ 2, CONV_K, @intCast(hidden) };
                 const base = try bf16ArrShaped(&base_shape, 310 + li * 7 + which.len, s);
                 defer _ = mlx.mlx_array_free(base);
                 try put(map, try std.fmt.bufPrint(&key_buf, "layers.{d}." ++ which ++ ".base_kernel", .{li}), base);
-                try putW(map, try std.fmt.bufPrint(&key_buf, "layers.{d}." ++ which ++ ".kernel_projection.weight", .{li}), 2 * CONV_K * groups, HIDDEN, 330 + li * 7 + which.len, s);
+                try putW(map, try std.fmt.bufPrint(&key_buf, "layers.{d}." ++ which ++ ".kernel_projection.weight", .{li}), 2 * CONV_K * groups, hidden, 330 + li * 7 + which.len, s);
             }
         }
         try mlx.check(mlx.mlx_save_safetensors(st_path.ptr, map, meta));
     }
+
+    pub const ASSISTANT2_CONFIG_256 =
+        \\{
+        \\  "architectures": ["DFlash2DraftModel"],
+        \\  "model_type": "qwen3",
+        \\  "is_causal": false,
+        \\  "dflash_config": {
+        \\    "block_size": 4,
+        \\    "mask_token_id": 255,
+        \\    "target_layer_ids": [0, 2],
+        \\    "conv_kernel_size": 2,
+        \\    "conv_group_size": 8,
+        \\    "selector_rank": 16,
+        \\    "selector_top_k": 4
+        \\  },
+        \\  "hidden_size": 256,
+        \\  "intermediate_size": 128,
+        \\  "num_hidden_layers": 2,
+        \\  "num_attention_heads": 4,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 16,
+        \\  "rms_norm_eps": 1e-5,
+        \\  "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+        \\  "sliding_window": 8,
+        \\  "vocab_size": 256,
+        \\  "layer_types": ["sliding_attention", "full_attention"]
+        \\}
+    ;
 
     /// A `<prefix>.weight` written PACKED, with its `.scales`/`.biases`
     /// siblings — the pre-quantized-sidecar shape.

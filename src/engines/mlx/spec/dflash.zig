@@ -29,6 +29,8 @@ const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudget;
 const dflashTraceEnabled = @import("mtp/trace.zig").dflashTraceEnabled;
 const dflashTreeNodes = @import("dflash_tree.zig").dflashTreeNodes;
+const jointCopy = @import("dflash_tree.zig").jointCopy;
+const contextCopy = @import("dflash_tree.zig").contextCopy;
 const filteredProbsBlock = @import("../sampling/spec_sampling.zig").filteredProbsBlock;
 const mtp_acceptance = @import("../../../sdk/spec/mtp_acceptance.zig");
 const mtpBatchedAcceptGraph = @import("mtp/batched_graph.zig").mtpBatchedAcceptGraph;
@@ -254,7 +256,10 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     const tree_round = use_selector and !use_markov and (serial or !stochastic) and xfm.specTreeSupported() and self.dflash_pol == null;
     // A continuation the context backs long enough to fill the tree is
     // verified as the round's chain, with no assistant forward.
-    if (tree_round and self.dflash_copy_silent > 0) {
+    const joint = tree_round and !serial and jointCopy();
+    var joint_owned: []u32 = &.{};
+    defer if (joint_owned.len > 0) allocator.free(joint_owned);
+    if (tree_round and self.dflash_copy_silent > 0 and !joint) {
         self.dflash_copy_silent -= 1;
     } else if (tree_round) {
         const prompt = self.prompt_ids_owned;
@@ -263,11 +268,11 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         defer allocator.free(committed);
         pld_index.tailWindow(committed, prompt, gen, t1);
         var tree_copy: ?[]const u32 = null;
-        if (pld_index.backedCopy(committed, dflashTreeNodes(m), DFLASH_COPY_MATCH)) |c| {
-            if (c.draft.len == dflashTreeNodes(m)) tree_copy = c.draft;
+        if (contextCopy(committed, dflashTreeNodes(m), joint)) |c| {
+            if (joint) joint_owned = try allocator.dupe(u32, c) else tree_copy = c;
         }
         var from_record = false;
-        if (tree_copy == null) {
+        if (tree_copy == null and joint_owned.len == 0) {
             // Recall: the context backs no continuation — the persistent
             // record may (a reply this model wrote before, a re-sent turn).
             // Same tree round, same verify; the record's own confidence bar
@@ -283,7 +288,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
             }
         }
         if (tree_copy) |chain| {
-            const res = try self.dflashTreeRound(allocator, model, dctx, null, null, t1, m, anchor_pos, kv_step_snap, serial, chain);
+            const res = try self.dflashTreeRound(allocator, model, dctx, null, null, t1, m, anchor_pos, kv_step_snap, serial, chain, &.{});
             if (from_record) {
                 if (self.recall) |*rd| rd.observe(@intCast(chain.len), @intCast(res.accepted_tokens), self.recall_round);
                 self.dflash_recalls += 1;
@@ -432,7 +437,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         try mlx.check(mlx.mlx_slice(&draft_logits, draft_logits_all, &start, 3, &stop, 3, &strides, 3, s));
     }
     if (tree_round) {
-        return try self.dflashTreeRound(allocator, model, dctx, blk_hidden, draft_logits, t1, m, anchor_pos, kv_step_snap, serial, &.{});
+        return try self.dflashTreeRound(allocator, model, dctx, blk_hidden, draft_logits, t1, m, anchor_pos, kv_step_snap, serial, &.{}, joint_owned);
     }
     var sel_path: ?dflash_mod.SelectedPath = null;
     defer if (sel_path) |*sp| sp.deinit(allocator);

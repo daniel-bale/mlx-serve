@@ -13,6 +13,9 @@ const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudge
 const dflashTraceEnabled = @import("mtp/trace.zig").dflashTraceEnabled;
 const isEosId = @import("../../../sdk/request/stops.zig").isEosId;
 const verifyArgmax = @import("verify.zig").verifyArgmax;
+const joint_tree = @import("joint_tree.zig");
+const pld_index = @import("../../../sdk/spec/pld_index.zig");
+const env = @import("../../../env.zig");
 
 
 var dflash_tree_logged = false;
@@ -21,12 +24,50 @@ var dflash_copy_logged = false;
 /// of its graph is built (27B tree rounds: 52.8 -> 50.3 ms).
 pub const VERIFY_PIPELINE_LAYERS: u32 = 4;
 /// Rows of a draft-tree verify: the pending token and up to 15 nodes.
-pub const DFLASH_TREE_W = 16;
+pub const DFLASH_TREE_W = joint_tree.MAX_ROWS;
 /// Context tokens that must back a copied continuation (TensorFold's
 /// "confident" bar: shorter backing lost more rounds than it won at 4k-16k).
 pub const DFLASH_COPY_MATCH = 24;
 /// Tokens the copy lookup scans back over each round (the copy and the scan are per round).
 pub const DFLASH_COPY_WINDOW = 65536;
+
+pub fn jointCopy() bool {
+    return env.on(.MLX_SERVE_DFLASH_JOINT_COPY);
+}
+
+pub fn contextCopy(committed: []const u32, nodes: usize, joint: bool) ?[]const u32 {
+    const c = pld_index.backedCopy(committed, nodes, DFLASH_COPY_MATCH) orelse return null;
+    return if (joint or c.draft.len == nodes) c.draft else null;
+}
+
+fn neuralRows(t1: u32, tree: *const dflash_mod.DraftTree) joint_tree.Rows {
+    var rows: joint_tree.Rows = .{};
+    _ = rows.push(-1, t1);
+    for (tree.tokens, tree.parents) |tok, par| _ = rows.push(if (par < 0) 0 else par + 1, tok);
+    return rows;
+}
+
+pub const Built = struct { rows: joint_tree.Rows, joint_start: ?usize, displaced: bool };
+
+pub fn buildRows(allocator: std.mem.Allocator, lat: *const dflash_mod.Lattice, t1: u32, max_nodes: usize, temperature: f32, noise: ?[]const f32, joint: []const u32) !Built {
+    var full = try dflash_mod.bestFirstTree(allocator, lat, .{ .max_nodes = max_nodes, .temperature = temperature, .noise = noise });
+    defer full.deinit(allocator);
+    var rows = neuralRows(t1, &full);
+    const baseline = joint_tree.unshared(&rows, joint).tail.len;
+    if (baseline == 0) return .{ .rows = rows, .joint_start = null, .displaced = false };
+    if (full.tokens.len < max_nodes) {
+        const start = rows.len;
+        _ = joint_tree.appendDivergence(&rows, joint);
+        return .{ .rows = rows, .joint_start = start, .displaced = false };
+    }
+    var less = try dflash_mod.bestFirstTree(allocator, lat, .{ .max_nodes = max_nodes - 1, .temperature = temperature, .noise = noise });
+    defer less.deinit(allocator);
+    var short = neuralRows(t1, &less);
+    if (joint_tree.unshared(&short, joint).tail.len != baseline) return .{ .rows = rows, .joint_start = null, .displaced = false };
+    const start = short.len;
+    _ = joint_tree.appendDivergence(&short, joint);
+    return .{ .rows = short, .joint_start = start, .displaced = true };
+}
 
 /// `[m, k]` Gumbel noise each lattice position's candidates get from the
 /// keyed draw of its verify row (generated index G + 1 + position).
@@ -64,6 +105,7 @@ pub fn dflashTreeRound(
     kv_step_snap: usize,
     serial: bool,
     copy: []const u32,
+    joint: []const u32,
 ) !DrafterStepResult {
     const xfm = self.xfm;
     const s = xfm.s;
@@ -76,44 +118,30 @@ pub fn dflashTreeRound(
         log.info("[dflash] draft trees engaged: up to {d} nodes a round\n", .{max_nodes});
     }
 
-    // Rows: 0 = t1 (the root), then the lattice's best-first tree, or the
-    // copied continuation as a chain.
-    var w: usize = 1;
-    var parents: [MAX_W]i32 = undefined;
-    var depth: [MAX_W]i32 = undefined;
-    var toks: [MAX_W]i32 = undefined;
-    parents[0] = -1;
-    depth[0] = 0;
-    toks[0] = @intCast(t1);
+    var rows: joint_tree.Rows = .{};
+    _ = rows.push(-1, t1);
+    var joint_start: ?usize = null;
+    var joint_displaced = false;
     if (copy.len == 0) {
         var lat = try dflash_mod.lattice(allocator, &model.selector.?, model.config.selector_top_k, blk_hidden.?, draft_logits.?, t1, s);
         defer lat.deinit(allocator);
         // A sampled target's scores carry its own noise at each position's candidates.
         const noise: ?[]f32 = if (serial) try self.treeNoise(allocator, &lat) else null;
         defer if (noise) |nz| allocator.free(nz);
-        var tree = try dflash_mod.bestFirstTree(allocator, &lat, .{
-            .max_nodes = max_nodes,
-            .temperature = if (serial) self.sampling.temperature else 1.0,
-            .noise = noise,
-        });
-        defer tree.deinit(allocator);
-        for (tree.tokens, tree.parents, tree.depth) |tok, par, d| {
-            parents[w] = if (par < 0) 0 else par + 1;
-            depth[w] = @intCast(d + 1);
-            toks[w] = @intCast(tok);
-            w += 1;
-        }
+        const built = try buildRows(allocator, &lat, t1, max_nodes, if (serial) self.sampling.temperature else 1.0, noise, joint);
+        rows = built.rows;
+        joint_start = built.joint_start;
+        joint_displaced = built.displaced;
     }
     if (copy.len > 0 and !dflash_copy_logged) {
         dflash_copy_logged = true;
         log.info("[dflash] context copy verified as the round's chain ({d} rows)\n", .{copy.len + 1});
     }
-    for (copy, 1..) |tok, d| {
-        parents[w] = @intCast(w - 1);
-        depth[w] = @intCast(d);
-        toks[w] = @intCast(tok);
-        w += 1;
-    }
+    for (copy) |tok| _ = rows.push(@intCast(rows.len - 1), tok);
+    const w = rows.len;
+    const parents = rows.parents;
+    const depth = rows.depth;
+    var toks = rows.toks;
     var max_depth: i32 = 0;
     for (depth[0..w]) |d| max_depth = @max(max_depth, d);
     if (tracing) {
@@ -169,6 +197,16 @@ pub fn dflashTreeRound(
     accepted = capAcceptedForTokenBudget(accepted, self.completion_tokens, self.max_tokens);
     const next_pending: u32 = @intCast(ids[path_rows[accepted]]);
     if (serial) self.sampling.draw = self.generated_ids.items.len + accepted + 2;
+    if (joint_start) |first| {
+        var kept_tail: u32 = 0;
+        for (path_rows[1 .. accepted + 1]) |r| {
+            if (r >= first) kept_tail += 1;
+        }
+        self.dflash_joint_rounds += 1;
+        self.dflash_joint_displaced += @intFromBool(joint_displaced);
+        self.dflash_joint_kept += kept_tail;
+        log.debug("  [dflash-joint] rows={d} displaced={} accepted={d} kept_copy={d}\n", .{ w, joint_displaced, accepted, kept_tail });
+    }
     // A copy that keeps nothing four rounds running pauses the copies.
     if (copy.len > 0) {
         self.dflash_copy_misses = if (accepted == 0) self.dflash_copy_misses + 1 else 0;
