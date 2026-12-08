@@ -32,25 +32,24 @@ pub fn unshared(rows: *const Rows, copy: []const u32) struct { parent: i32, tail
     return .{ .parent = cur, .tail = copy[copy.len..] };
 }
 
-pub fn appendCopy(rows: *Rows, copy: []const u32, max_rows: usize) usize {
+pub fn appendDivergence(rows: *Rows, copy: []const u32) bool {
     const u = unshared(rows, copy);
-    const room = @min(max_rows, MAX_ROWS - rows.len, u.tail.len);
-    var parent = u.parent;
-    for (u.tail[0..room]) |tok| parent = @intCast(rows.push(parent, tok));
-    return room;
+    if (u.tail.len == 0 or rows.len == MAX_ROWS) return false;
+    _ = rows.push(u.parent, u.tail[0]);
+    return true;
 }
 
-test "a copy that leaves the neural nodes at the first divergence adds a chain under the node it shared" {
+test "the copy's first unshared token is one row under the node it shared, and nothing else of it" {
     var rows: Rows = .{};
     _ = rows.push(-1, 10);
     const a = rows.push(0, 20);
     const lower = rows.push(@intCast(a), 30);
     _ = rows.push(@intCast(lower), 99);
-    const added = appendCopy(&rows, &.{ 20, 31, 99, 7 }, 3);
-    try std.testing.expectEqual(@as(usize, 3), added);
-    try std.testing.expectEqualSlices(i32, &.{ -1, 0, 1, 2, 1, 4, 5 }, rows.parents[0..rows.len]);
-    try std.testing.expectEqualSlices(i32, &.{ 10, 20, 30, 99, 31, 99, 7 }, rows.toks[0..rows.len]);
-    try std.testing.expectEqualSlices(i32, &.{ 0, 1, 2, 3, 2, 3, 4 }, rows.depth[0..rows.len]);
+    try std.testing.expect(appendDivergence(&rows, &.{ 20, 31, 99, 7 }));
+    try std.testing.expectEqual(@as(usize, 5), rows.len);
+    try std.testing.expectEqual(@as(i32, 1), rows.parents[4]);
+    try std.testing.expectEqual(@as(i32, 31), rows.toks[4]);
+    try std.testing.expectEqual(@as(i32, 2), rows.depth[4]);
 }
 
 test "the same token under two parents is two rows, one under one parent is shared" {
@@ -58,21 +57,19 @@ test "the same token under two parents is two rows, one under one parent is shar
     _ = rows.push(-1, 10);
     const a = rows.push(0, 20);
     _ = rows.push(@intCast(a), 30);
-    try std.testing.expectEqual(@as(usize, 0), appendCopy(&rows, &.{ 20, 30 }, 4));
+    try std.testing.expect(!appendDivergence(&rows, &.{ 20, 30 }));
     try std.testing.expectEqual(@as(usize, 3), rows.len);
-    try std.testing.expectEqual(@as(usize, 1), appendCopy(&rows, &.{30}, 4));
+    try std.testing.expect(appendDivergence(&rows, &.{30}));
     try std.testing.expectEqual(@as(i32, 0), rows.parents[3]);
     try std.testing.expectEqual(@as(i32, 1), rows.depth[3]);
 }
 
-test "a copy stays inside the row budget and never past its own rows" {
+test "a full row budget and an empty copy add nothing" {
     var rows: Rows = .{};
     _ = rows.push(-1, 10);
-    for (0..13) |i| _ = rows.push(0, @intCast(100 + i));
-    try std.testing.expectEqual(@as(usize, 2), appendCopy(&rows, &.{ 1, 2, 3, 4 }, 4));
-    try std.testing.expectEqual(@as(usize, MAX_ROWS), rows.len);
+    for (1..MAX_ROWS) |i| _ = rows.push(0, @intCast(100 + i));
+    try std.testing.expect(!appendDivergence(&rows, &.{ 1, 2 }));
     var empty: Rows = .{};
     _ = empty.push(-1, 10);
-    try std.testing.expectEqual(@as(usize, 0), appendCopy(&empty, &.{}, 4));
-    try std.testing.expectEqual(@as(usize, 1), appendCopy(&empty, &.{5}, 1));
+    try std.testing.expect(!appendDivergence(&empty, &.{}));
 }

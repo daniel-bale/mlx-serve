@@ -14,6 +14,7 @@ const dflashTraceEnabled = @import("mtp/trace.zig").dflashTraceEnabled;
 const isEosId = @import("../../../sdk/request/stops.zig").isEosId;
 const verifyArgmax = @import("verify.zig").verifyArgmax;
 const joint_tree = @import("joint_tree.zig");
+const pld_index = @import("../../../sdk/spec/pld_index.zig");
 const env = @import("../../../env.zig");
 
 
@@ -30,17 +31,35 @@ pub const DFLASH_COPY_MATCH = 24;
 /// Tokens the copy lookup scans back over each round (the copy and the scan are per round).
 pub const DFLASH_COPY_WINDOW = 65536;
 
-pub fn jointCopyRows() usize {
-    return @min(env.int(.MLX_SERVE_DFLASH_JOINT_COPY_ROWS, usize, 0), DFLASH_TREE_W - 2);
+pub fn jointCopy() bool {
+    return env.on(.MLX_SERVE_DFLASH_JOINT_COPY);
 }
 
-fn neuralRows(t1: u32, tree: ?*const dflash_mod.DraftTree) joint_tree.Rows {
+pub fn contextCopy(committed: []const u32, nodes: usize, joint: bool) ?[]const u32 {
+    const c = pld_index.backedCopy(committed, nodes, DFLASH_COPY_MATCH) orelse return null;
+    return if (joint or c.draft.len == nodes) c.draft else null;
+}
+
+fn neuralRows(t1: u32, tree: *const dflash_mod.DraftTree) joint_tree.Rows {
     var rows: joint_tree.Rows = .{};
     _ = rows.push(-1, t1);
-    if (tree) |t| for (t.tokens, t.parents) |tok, par| {
-        _ = rows.push(if (par < 0) 0 else par + 1, tok);
-    };
+    for (tree.tokens, tree.parents) |tok, par| _ = rows.push(if (par < 0) 0 else par + 1, tok);
     return rows;
+}
+
+pub const Built = struct { rows: joint_tree.Rows, joint_start: usize, displaced: bool };
+
+pub fn buildRows(allocator: std.mem.Allocator, lat: *const dflash_mod.Lattice, t1: u32, max_nodes: usize, temperature: f32, noise: ?[]const f32, joint: []const u32) !Built {
+    const joint_on = joint.len > 0 and max_nodes > 1;
+    var tree = try dflash_mod.bestFirstTree(allocator, lat, .{ .max_nodes = if (joint_on) max_nodes - 1 else max_nodes, .temperature = temperature, .noise = noise });
+    defer tree.deinit(allocator);
+    var rows = neuralRows(t1, &tree);
+    const start = rows.len;
+    if (!joint_on) return .{ .rows = rows, .joint_start = joint_tree.MAX_ROWS, .displaced = false };
+    if (joint_tree.appendDivergence(&rows, joint)) return .{ .rows = rows, .joint_start = start, .displaced = tree.tokens.len == max_nodes - 1 };
+    var full = try dflash_mod.bestFirstTree(allocator, lat, .{ .max_nodes = max_nodes, .temperature = temperature, .noise = noise });
+    defer full.deinit(allocator);
+    return .{ .rows = neuralRows(t1, &full), .joint_start = joint_tree.MAX_ROWS, .displaced = false };
 }
 
 /// `[m, k]` Gumbel noise each lattice position's candidates get from the
@@ -92,34 +111,20 @@ pub fn dflashTreeRound(
         log.info("[dflash] draft trees engaged: up to {d} nodes a round\n", .{max_nodes});
     }
 
-    var rows = neuralRows(t1, null);
+    var rows: joint_tree.Rows = .{};
+    _ = rows.push(-1, t1);
     var joint_start: usize = MAX_W;
-    var joint_displaced: usize = 0;
+    var joint_displaced = false;
     if (copy.len == 0) {
         var lat = try dflash_mod.lattice(allocator, &model.selector.?, model.config.selector_top_k, blk_hidden.?, draft_logits.?, t1, s);
         defer lat.deinit(allocator);
         // A sampled target's scores carry its own noise at each position's candidates.
         const noise: ?[]f32 = if (serial) try self.treeNoise(allocator, &lat) else null;
         defer if (noise) |nz| allocator.free(nz);
-        const temperature = if (serial) self.sampling.temperature else 1.0;
-        const reserve = if (joint.len > 0) @min(jointCopyRows(), max_nodes - 1) else 0;
-        var budget = max_nodes - reserve;
-        var tree = try dflash_mod.bestFirstTree(allocator, &lat, .{ .max_nodes = budget, .temperature = temperature, .noise = noise });
-        defer tree.deinit(allocator);
-        if (reserve > 0) {
-            var probe = neuralRows(t1, &tree);
-            const tail = joint_tree.appendCopy(&probe, joint, reserve);
-            if (tail < reserve) {
-                const wider = try dflash_mod.bestFirstTree(allocator, &lat, .{ .max_nodes = max_nodes - tail, .temperature = temperature, .noise = noise });
-                tree.deinit(allocator);
-                tree = wider;
-                budget = max_nodes - tail;
-            }
-        }
-        rows = neuralRows(t1, &tree);
-        joint_start = rows.len;
-        const added = if (reserve > 0) joint_tree.appendCopy(&rows, joint, reserve) else 0;
-        if (added > 0 and tree.tokens.len == budget) joint_displaced = max_nodes - budget;
+        const built = try buildRows(allocator, &lat, t1, max_nodes, if (serial) self.sampling.temperature else 1.0, noise, joint);
+        rows = built.rows;
+        joint_start = built.joint_start;
+        joint_displaced = built.displaced;
     }
     if (copy.len > 0 and !dflash_copy_logged) {
         dflash_copy_logged = true;
@@ -191,10 +196,9 @@ pub fn dflashTreeRound(
             if (r >= joint_start) kept_tail += 1;
         }
         self.dflash_joint_rounds += 1;
-        self.dflash_joint_rows += w - joint_start;
-        self.dflash_joint_displaced += joint_displaced;
+        self.dflash_joint_displaced += @intFromBool(joint_displaced);
         self.dflash_joint_kept += kept_tail;
-        log.debug("  [dflash-joint] rows={d} copy_rows={d} displaced={d} accepted={d} kept_copy={d}\n", .{ w, w - joint_start, joint_displaced, accepted, kept_tail });
+        log.debug("  [dflash-joint] rows={d} displaced={} accepted={d} kept_copy={d}\n", .{ w, joint_displaced, accepted, kept_tail });
     }
     // A copy that keeps nothing four rounds running pauses the copies.
     if (copy.len > 0) {

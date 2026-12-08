@@ -760,7 +760,10 @@ fn greedyAt(g: *ops.Graph, logits: Array, row: usize) !i32 {
     return out;
 }
 
-const STREAM = 14;
+const STREAM = 24;
+const DEPTH = 4;
+const K = 4;
+const NODES = dflash_tree.DFLASH_TREE_W - 1;
 
 const Serial = struct {
     toks: [STREAM]i32 = undefined,
@@ -778,15 +781,36 @@ const Serial = struct {
     }
 };
 
-const Round = struct { accepted: u32, emitted: [dflash_tree.DFLASH_TREE_W]i32, pending: i32, rows: usize };
+fn wrong(tok: i32) i32 {
+    return @mod(tok + 1, 250);
+}
 
-fn jointRound(g: *ops.Graph, x: *Transformer, lane: *Lane, pending: i32, want_row0: Array, neural: []const i32, copy: []const u32, copy_rows: usize) !Round {
+fn lattice(tops: *const [DEPTH]i32, truth: *const [DEPTH]i32) !dflash_mod.Lattice {
+    const a = testing.allocator;
+    var lat: dflash_mod.Lattice = .{
+        .m = DEPTH,
+        .k = K,
+        .cands = try a.alloc(i32, DEPTH * K),
+        .unary = try a.alloc(f32, DEPTH * K),
+        .e0 = try a.alloc(f32, K),
+        .e = try a.alloc(f32, (DEPTH - 1) * K * K),
+    };
+    @memset(lat.e0, 0);
+    @memset(lat.e, 0);
+    for (0..DEPTH) |d| for (0..K) |j| {
+        var c = @mod(tops[d] + 13 * @as(i32, @intCast(j)), 256);
+        if (j > 0 and c == truth[d]) c = wrong(c);
+        if (j > 0 and c == tops[d]) c = wrong(c);
+        lat.cands[d * K + j] = c;
+        lat.unary[d * K + j] = 5.0 - 1.5 * @as(f32, @floatFromInt(j));
+    };
+    return lat;
+}
+
+const Round = struct { accepted: u32, emitted: [dflash_tree.DFLASH_TREE_W]i32, pending: i32 };
+
+fn treeRound(g: *ops.Graph, x: *Transformer, lane: *Lane, rows: *const joint_tree.Rows, want_row0: Array) !Round {
     const s = fixture.stream();
-    var rows: joint_tree.Rows = .{};
-    _ = rows.push(-1, @intCast(pending));
-    var par: i32 = 0;
-    for (neural) |t| par = @intCast(rows.push(par, @intCast(t)));
-    _ = joint_tree.appendCopy(&rows, copy, copy_rows);
     const w = rows.len;
     var max_depth: i32 = 0;
     for (rows.depth[0..w]) |d| max_depth = @max(max_depth, d);
@@ -834,12 +858,19 @@ fn jointRound(g: *ops.Graph, x: *Transformer, lane: *Lane, pending: i32, want_ro
     }
     lane.off = anchor + n_commit;
 
-    var res: Round = .{ .accepted = accepted, .emitted = undefined, .pending = ids_buf[path_rows[accepted]], .rows = w };
+    var res: Round = .{ .accepted = accepted, .emitted = undefined, .pending = ids_buf[path_rows[accepted]] };
     for (path_rows[0..n_commit], res.emitted[0..n_commit]) |r, *e| e.* = rows.toks[r];
     return res;
 }
 
-fn jointPasses(p: *Pair, copy_wins: bool, copy_rows: usize) !u32 {
+fn loopWindow(buf: *[32]u32, t: *const [STREAM]i32, copy_wins: bool) void {
+    const period = [4]u32{ @intCast(t[1]), @intCast(if (copy_wins) t[2] else wrong(t[2])), @intCast(t[3]), @intCast(t[0]) };
+    for (buf, 0..) |*b, i| b.* = period[i % 4];
+}
+
+const Arm = struct { passes: u32, emitted: usize, displaced: bool, copy_row: bool };
+
+fn jointArm(p: *Pair, copy_wins: bool, joint: bool, horizon: usize) !Arm {
     const a = testing.allocator;
     const x = &p.xfm;
     try testing.expect(x.specTreeSupported());
@@ -854,53 +885,126 @@ fn jointPasses(p: *Pair, copy_wins: bool, copy_rows: usize) !u32 {
     try lane.init(x);
     defer lane.deinit();
     _ = try g.adopt(try x.forwardWith(&lane.ctx, prompt));
-    const wrong = struct {
-        fn of(tok: i32) i32 {
-            return @mod(tok + 1, 250);
-        }
-    }.of;
 
+    var arm: Arm = .{ .passes = 0, .emitted = 0, .displaced = false, .copy_row = false };
     var pos: usize = 0;
-    var passes: u32 = 0;
-    while (pos < 5) : (passes += 1) {
-        var neural: [3]i32 = undefined;
-        var copy: [4]u32 = undefined;
-        var copy_len: usize = 0;
-        if (passes == 0 and copy_wins) {
-            neural[0..2].* = .{ t[1], wrong(t[2]) };
-            for (&copy, t[1..5]) |*c, tok| c.* = @intCast(tok);
-            copy_len = 4;
-        } else if (passes == 0) {
-            neural = .{ t[1], t[2], t[3] };
-            copy = .{ @intCast(t[1]), @intCast(wrong(t[2])), @intCast(wrong(t[3])), @intCast(wrong(t[4])) };
-            copy_len = 4;
-        } else neural = .{ t[pos + 1], t[pos + 2], t[pos + 3] };
-        const n_neural: usize = if (passes == 0 and copy_wins) 2 else 3;
-        const r = try jointRound(&g, x, &lane, t[pos], sr.after[pos], neural[0..n_neural], copy[0..copy_len], copy_rows);
-        try testing.expect(r.rows <= dflash_tree.DFLASH_TREE_W);
+    while (pos < horizon) : (arm.passes += 1) {
+        var tops: [DEPTH]i32 = undefined;
+        var truth: [DEPTH]i32 = undefined;
+        for (0..DEPTH) |d| {
+            truth[d] = t[pos + 1 + d];
+            tops[d] = truth[d];
+        }
+        if (arm.passes == 0 and copy_wins) tops[1] = wrong(truth[1]);
+        var lat = try lattice(&tops, &truth);
+        defer lat.deinit(a);
+
+        var committed: [32]u32 = undefined;
+        var short: [64]u32 = undefined;
+        var window: []const u32 = undefined;
+        if (arm.passes == 0) {
+            loopWindow(&committed, t, copy_wins);
+            window = &committed;
+        } else {
+            for (short[0 .. pos + 1], t[0 .. pos + 1]) |*d, v| d.* = @intCast(v);
+            window = short[0 .. pos + 1];
+        }
+        const selected = dflash_tree.contextCopy(window, NODES, joint);
+        try testing.expect(joint or selected == null);
+        const built = try dflash_tree.buildRows(a, &lat, @intCast(t[pos]), NODES, 1.0, null, selected orelse &.{});
+        if (arm.passes == 0) {
+            arm.displaced = built.displaced;
+            arm.copy_row = built.joint_start < built.rows.len;
+        }
+        try testing.expect(built.rows.len <= dflash_tree.DFLASH_TREE_W);
+
+        const r = try treeRound(&g, x, &lane, &built.rows, sr.after[pos]);
         try testing.expectEqualSlices(i32, t[pos .. pos + r.accepted + 1], r.emitted[0 .. r.accepted + 1]);
         try testing.expectEqual(t[pos + r.accepted + 1], r.pending);
         pos += r.accepted + 1;
     }
     const next = try g.adopt(try x.forwardWith(&lane.ctx, try fixture.tokens(&g, t[pos .. pos + 1])));
     try ops.expectBitEqual(next, sr.after[pos]);
-    return passes;
+    arm.emitted = pos;
+    return arm;
 }
 
-test "qwen3_5 served: a copied branch beside the neural nodes emits serial greedy's ids, pending id and next forward, and a winning copy saves a target pass" {
+test "qwen3_5 served: one copied row beside the neural tree emits serial greedy's ids, pending id and next forward, and a winning copy gains a token" {
     var p: Pair = undefined;
     try openBound(&p, true, 0x5e0a);
     defer p.close();
-    try testing.expectEqual(@as(u32, 2), try jointPasses(&p, true, 0));
-    try testing.expectEqual(@as(u32, 1), try jointPasses(&p, true, 3));
+    const off = try jointArm(&p, true, false, 8);
+    const one = try jointArm(&p, true, true, 8);
+    try testing.expect(!off.copy_row and one.copy_row and one.displaced);
+    try testing.expectEqual(off.emitted + 1, one.emitted);
+    try testing.expectEqual(@as(u32, 3), off.passes);
+    try testing.expectEqual(@as(u32, 2), one.passes);
+    const off7 = try jointArm(&p, true, false, 7);
+    const one7 = try jointArm(&p, true, true, 7);
+    try testing.expectEqual(off7.passes, one7.passes);
 }
 
-test "qwen3_5 served: a losing copied branch leaves the neural path's ids, pending id, next forward and target passes as they were" {
+test "qwen3_5 served: a losing copied row leaves the neural path's ids, pending id, next forward and target passes as they were" {
     var p: Pair = undefined;
     try openBound(&p, true, 0x5e0a);
     defer p.close();
-    try testing.expectEqual(@as(u32, 2), try jointPasses(&p, false, 0));
-    try testing.expectEqual(@as(u32, 2), try jointPasses(&p, false, 3));
+    const off = try jointArm(&p, false, false, 8);
+    const one = try jointArm(&p, false, true, 8);
+    try testing.expect(one.copy_row and one.displaced);
+    try testing.expectEqual(off.emitted, one.emitted);
+    try testing.expectEqual(off.passes, one.passes);
+}
+
+test "qwen3_5 served: the budgeted builder displaces the lowest-ranked neural row for the copied one" {
+    const a = testing.allocator;
+    const truth = [DEPTH]i32{ 11, 22, 33, 44 };
+    var wrong_top = truth;
+    wrong_top[1] = wrong(truth[1]);
+    var lat = try lattice(&wrong_top, &truth);
+    defer lat.deinit(a);
+    var window: [32]u32 = undefined;
+    var t: [STREAM]i32 = @splat(0);
+    t[0..4].* = .{ 5, 11, 22, 33 };
+    loopWindow(&window, &t, true);
+    const copy = dflash_tree.contextCopy(&window, NODES, true).?;
+    try testing.expectEqualSlices(u32, &.{ 11, 22, 33, 5 }, copy);
+    try testing.expect(dflash_tree.contextCopy(&window, NODES, false) == null);
+
+    const off = try dflash_tree.buildRows(a, &lat, 5, NODES, 1.0, null, &.{});
+    const one = try dflash_tree.buildRows(a, &lat, 5, NODES, 1.0, null, copy);
+    try testing.expectEqual(off.rows.len, one.rows.len);
+    try testing.expectEqual(NODES + 1, one.rows.len);
+    try testing.expect(one.displaced);
+
+    var missing: usize = 0;
+    var gone: usize = 0;
+    for (1..off.rows.len) |r| if (!hasPath(&one.rows, &off.rows, r)) {
+        missing += 1;
+        gone = r;
+    };
+    try testing.expectEqual(@as(usize, 1), missing);
+    for (1..off.rows.len) |r| try testing.expect(off.rows.parents[r] != @as(i32, @intCast(gone)));
+    std.debug.print("joint copy displaced neural row {d}: depth {d}, token {d}, under token {d}\n", .{ gone, off.rows.depth[gone], off.rows.toks[gone], off.rows.toks[@intCast(off.rows.parents[gone])] });
+    try testing.expectEqual(@as(i32, 22), one.rows.toks[one.joint_start]);
+    try testing.expectEqual(@as(i32, 2), one.rows.depth[one.joint_start]);
+}
+
+fn hasPath(hay: *const joint_tree.Rows, rows: *const joint_tree.Rows, row: usize) bool {
+    var chain: [dflash_tree.DFLASH_TREE_W]i32 = undefined;
+    var n: usize = 0;
+    var cur: i32 = @intCast(row);
+    while (cur > 0) : (cur = rows.parents[@intCast(cur)]) {
+        chain[n] = rows.toks[@intCast(cur)];
+        n += 1;
+    }
+    var at: i32 = 0;
+    while (n > 0) {
+        n -= 1;
+        at = for (1..hay.len) |h| {
+            if (hay.parents[h] == at and hay.toks[h] == chain[n]) break @as(i32, @intCast(h));
+        } else return false;
+    }
+    return true;
 }
 
 const lora = @import("../../sdk/weights/lora.zig");

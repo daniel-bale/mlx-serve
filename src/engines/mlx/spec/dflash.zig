@@ -29,7 +29,8 @@ const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudget;
 const dflashTraceEnabled = @import("mtp/trace.zig").dflashTraceEnabled;
 const dflashTreeNodes = @import("dflash_tree.zig").dflashTreeNodes;
-const jointCopyRows = @import("dflash_tree.zig").jointCopyRows;
+const jointCopy = @import("dflash_tree.zig").jointCopy;
+const contextCopy = @import("dflash_tree.zig").contextCopy;
 const filteredProbsBlock = @import("../sampling/spec_sampling.zig").filteredProbsBlock;
 const mtp_acceptance = @import("../../../sdk/spec/mtp_acceptance.zig");
 const mtpBatchedAcceptGraph = @import("mtp/batched_graph.zig").mtpBatchedAcceptGraph;
@@ -255,10 +256,10 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     const tree_round = use_selector and !use_markov and (serial or !stochastic) and xfm.specTreeSupported() and self.dflash_pol == null;
     // A continuation the context backs long enough to fill the tree is
     // verified as the round's chain, with no assistant forward.
-    const joint_rows = if (tree_round) jointCopyRows() else 0;
+    const joint = tree_round and jointCopy();
     var joint_owned: []u32 = &.{};
     defer if (joint_owned.len > 0) allocator.free(joint_owned);
-    if (tree_round and self.dflash_copy_silent > 0 and joint_rows == 0) {
+    if (tree_round and self.dflash_copy_silent > 0 and !joint) {
         self.dflash_copy_silent -= 1;
     } else if (tree_round) {
         const prompt = self.prompt_ids_owned;
@@ -267,10 +268,8 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         defer allocator.free(committed);
         pld_index.tailWindow(committed, prompt, gen, t1);
         var tree_copy: ?[]const u32 = null;
-        if (pld_index.backedCopy(committed, dflashTreeNodes(m), DFLASH_COPY_MATCH)) |c| {
-            if (joint_rows > 0) {
-                joint_owned = try allocator.dupe(u32, c.draft);
-            } else if (c.draft.len == dflashTreeNodes(m)) tree_copy = c.draft;
+        if (contextCopy(committed, dflashTreeNodes(m), joint)) |c| {
+            if (joint) joint_owned = try allocator.dupe(u32, c) else tree_copy = c;
         }
         var from_record = false;
         if (tree_copy == null and joint_owned.len == 0) {
@@ -281,7 +280,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
             // in-context one, and its landing bands observe.
             if (self.recallArm()) |rd| {
                 if (self.recallAsk(committed, dflashTreeNodes(m))) |copy| {
-                    if (joint_rows > 0) {
+                    if (joint) {
                         if (copy.len > 0 and rd.last_match >= DFLASH_COPY_MATCH) joint_owned = try allocator.dupe(u32, copy);
                     } else if (copy.len == dflashTreeNodes(m) and rd.last_match >= DFLASH_COPY_MATCH) {
                         tree_copy = copy;
