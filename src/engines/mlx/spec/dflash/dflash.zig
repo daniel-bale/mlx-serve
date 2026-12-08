@@ -443,6 +443,7 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
     }
     const has_val_scale = if (contract.get("attention_value_scale")) |v| v != .null else false;
     const dmtp = try dmtp_config.parse(contract, head_dim, declared_block);
+    if (dmtp != null and !env.on(.MLX_SERVE_DMTP)) return error.UnsupportedDflashAttention;
     if ((partial != 1.0 and dmtp == null) or swa_sinks or has_val_scale) return error.UnsupportedDflashAttention;
 
     const lt_val = root.get("layer_types") orelse return error.IncompleteDflashConfig;

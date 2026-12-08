@@ -233,6 +233,8 @@ pub const Generator = struct {
     dflash_attempted: u64 = 0,
     /// Round policy (`dflash_policy.zig`); null = the fixed block and the sticky yield gate.
     dflash_pol: ?DflashPol = null,
+    /// Every DFlash round drafts its first token with the MTP head (`spec/dmtp_round.zig`).
+    dmtp_round: bool = false,
     /// Stats: rounds drafted from the context (no assistant forward), the tokens they proposed and the ones kept.
     dflash_copies: u64 = 0,
     /// Recall grafts: copy rounds whose draft came from the persistent record.

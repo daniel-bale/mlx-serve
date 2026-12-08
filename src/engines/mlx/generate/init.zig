@@ -1104,7 +1104,10 @@ pub fn initWithOptions(
         else
             .generic;
         const mtp_cap = @min(resolveMtpDepthCapForProfile(xfm.config.mtpDepth(options.mtp_depth), mtp_cost_profile), if (options.mtp) |h| h.maxDepth() else mtp_mod.MAX_DEPTH);
-        const dflash_bs: u32 = if (dflash_active)
+        const dmtp_round = dflash_active and mtp_active and options.dflash.?.dmtp != null;
+        const dflash_bs: u32 = if (dmtp_round)
+            options.dflash.?.config.block_size
+        else if (dflash_active)
             (if (options.dflash_block_size > 0) options.dflash_block_size else options.dflash.?.config.block_size)
         else if (options.dflash_block_size > 0)
             options.dflash_block_size
@@ -1152,7 +1155,8 @@ pub fn initWithOptions(
             .dflash = if (dflash_active) options.dflash else null,
             .dflash_ctx = dflash_ctx,
             .dflash_block_size = dflash_bs,
-            .dflash_pol = if (dflash_active and options.dflash_policy) .{ .plain = .seeded } else null,
+            .dflash_pol = if (dflash_active and options.dflash_policy and !dmtp_round) .{ .plain = .seeded } else null,
+            .dmtp_round = dmtp_round,
             .dflash_min_accepted_per_round = options.dflash_min_accepted_per_round,
             .mtp = if (mtp_active) options.mtp else null,
             .mtp_accept_graph = accept_route.graph,

@@ -4,6 +4,7 @@ const mlx = @import("../../../../mlx/ffi.zig");
 const dflash_mod = @import("dflash.zig");
 const dmtp_mod = @import("dmtp.zig");
 const ops = @import("../../../../mlx/ops.zig");
+const env = @import("../../../../env.zig");
 
 const TinyFix = dflash_mod.TinyFix;
 const testing = std.testing;
@@ -47,15 +48,15 @@ pub const CONFIG =
     \\  "sliding_window": 9,
     \\  "is_causal": false,
     \\  "block_size": 8,
-    \\  "num_target_layers": 6,
+    \\  "num_target_layers": 4,
     \\  "dflash_config": {
     \\    "block_size": 8,
     \\    "mask_token_id": 120,
     \\    "mask_mode": "consecutive",
     \\    "is_causal": false,
     \\    "swa_window_size": 8,
-    \\    "target_layer_ids": [0, 2, 5],
-    \\    "num_target_layers": 6,
+    \\    "target_layer_ids": [0, 2, 3],
+    \\    "num_target_layers": 4,
     \\    "feature_type": "fuse_hidden",
     \\    "feature_source": "post_next_hc_mix",
     \\    "target_hidden_size": 64,
@@ -172,7 +173,7 @@ fn writeDir(io: std.Io, tmp: *testing.TmpDir, s: mlx.mlx_stream, path_buf: []u8)
     return dir_path;
 }
 
-fn host(g: *ops.Graph, x: mlx.mlx_array) ![]const f32 {
+pub fn host(g: *ops.Graph, x: mlx.mlx_array) ![]const f32 {
     const f = try g.contiguous(try g.astype(x, .float32));
     try ops.eval(f);
     return (mlx.mlx_array_data_float32(f) orelse return error.NoData)[0..mlx.mlx_array_size(f)];
@@ -203,6 +204,8 @@ fn appendSpan(m: *const dflash_mod.DflashModel, ctx: *dflash_mod.DflashCtx, rows
 test "dmtp fixture: the released-shaped pack loads with its HC, gate and conditioner tensors" {
     const s = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();
+    const flag = env.override(.MLX_SERVE_DMTP, "1");
+    defer flag.restore();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [512]u8 = undefined;
@@ -220,6 +223,8 @@ test "dmtp fixture: the released-shaped pack loads with its HC, gate and conditi
 test "dmtp fixture: the conditioner adds its low-rank residual to the T1 slot and nothing else" {
     const s = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();
+    const flag = env.override(.MLX_SERVE_DMTP, "1");
+    defer flag.restore();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [512]u8 = undefined;
@@ -266,6 +271,8 @@ test "dmtp fixture: the conditioner adds its low-rank residual to the T1 slot an
 test "dmtp fixture: a block forward is finite, keeps the context cache and ignores how the context arrived" {
     const s = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();
+    const flag = env.override(.MLX_SERVE_DMTP, "1");
+    defer flag.restore();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [512]u8 = undefined;
@@ -301,6 +308,8 @@ test "dmtp fixture: a block forward is finite, keeps the context cache and ignor
 test "dmtp fixture: the T1 residual changes the draft block it conditions" {
     const s = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();
+    const flag = env.override(.MLX_SERVE_DMTP, "1");
+    defer flag.restore();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [512]u8 = undefined;
@@ -329,4 +338,16 @@ test "dmtp fixture: the T1 residual changes the draft block it conditions" {
     var moved: f32 = 0;
     for (p, w) |x, y| moved = @max(moved, @abs(x - y));
     try testing.expect(moved > 0);
+}
+
+test "dmtp fixture: without the lever the dual-anchor pack is refused as before" {
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const flag = env.override(.MLX_SERVE_DMTP, null);
+    defer flag.restore();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const dir_path = try writeDir(io, &tmp, s, &path_buf);
+    try testing.expectError(error.UnsupportedDflashAttention, dflash_mod.loadDflashQuant(io, testing.allocator, s, dir_path, 0));
 }

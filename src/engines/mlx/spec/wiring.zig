@@ -78,6 +78,17 @@ pub fn specInitWiring(
     };
 }
 
+/// A DMTP draft needs the model's MTP head beside it and a greedy request: without the head it drafts nothing,
+/// and a sampled request takes the head alone.
+pub fn dmtpWiring(w: SpecInitWiring, has_dmtp: bool, greedy: bool, enable_mtp: bool, has_mtp: bool, spec_ok: bool) SpecInitWiring {
+    if (!has_dmtp or !w.use_dflash) return w;
+    const head = spec_ok and enable_mtp and has_mtp;
+    var out = w;
+    out.use_mtp = head;
+    out.use_dflash = head and greedy;
+    return out;
+}
+
 /// Resolve the request-level switch shared by the classic external drafter
 /// and DFlash. Vision stays guarded by default: placeholder ids alone do not
 /// tell an external sidecar how to position image tokens. Muse and Nemotron
@@ -196,6 +207,20 @@ pub fn publishSpeculativeBlock(sch: *Scheduler, slot: *Slot, gen: *Generator, to
 }
 
 // ── tests ──
+
+test "dmtp wiring: a greedy request arms the draft and the head, a sampled one the head alone, no head neither" {
+    const base = specInitWiring(false, false, false, true, true, true, false, true, true);
+    const greedy = dmtpWiring(base, true, true, true, true, true);
+    try testing.expect(greedy.use_dflash and greedy.use_mtp);
+    const sampled = dmtpWiring(base, true, false, true, true, true);
+    try testing.expect(!sampled.use_dflash and sampled.use_mtp);
+    const headless = dmtpWiring(specInitWiring(false, false, false, true, false, true, false, true, true), true, true, true, false, true);
+    try testing.expect(!headless.use_dflash and !headless.use_mtp);
+    const opted_out = dmtpWiring(base, true, true, false, true, true);
+    try testing.expect(!opted_out.use_dflash and !opted_out.use_mtp);
+    const plain = dmtpWiring(base, false, true, true, true, true);
+    try testing.expect(plain.use_dflash and !plain.use_mtp);
+}
 
 test "drafter admission: vision gate admits Muse DFlash without weakening Qwen M-RoPE" {
     const generic = ModelConfig{};

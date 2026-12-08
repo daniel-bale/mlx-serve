@@ -1,0 +1,241 @@
+//! Same-round DMTP on the tiny trunk, a sidecar MTP head and the checkpoint-shaped draft: serial greedy and the head's next step.
+const std = @import("std");
+const env = @import("../../../env.zig");
+const mlx = @import("../../../mlx/ffi.zig");
+const ops = @import("../../../mlx/ops.zig");
+const io_util = @import("../../../sdk/util/io_util.zig");
+const model_mod = @import("../../../sdk/config/model.zig");
+const mtp_mod = @import("../../../sdk/spec/mtp/mtp.zig");
+const dflash_mod = @import("dflash/dflash.zig");
+const fixture = @import("dflash/dmtp_fixture.zig");
+const dmtp_round = @import("dmtp_round.zig");
+const dflash_round = @import("dflash.zig");
+const plugin_driver = @import("../plugin/driver.zig");
+const Generator = @import("../generate/generator.zig").Generator;
+const Tokenizer = @import("../../../sdk/tokenizer/tokenizer.zig").Tokenizer;
+const Transformer = @import("../transformer.zig").Transformer;
+const SamplingParams = @import("../sampling/params.zig").SamplingParams;
+
+const testing = std.testing;
+const Fx = dflash_mod.TinyFix;
+
+const prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28 };
+const STREAM: usize = 24;
+
+fn writeHead(path: []const u8, s: mlx.mlx_stream) !void {
+    const map = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(map);
+    const meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    const h = Fx.HIDDEN;
+    try Fx.putW(map, "mtp.fc.weight", h, 2 * h, 201, s);
+    for ([_][]const u8{ "mtp.pre_fc_norm_embedding.weight", "mtp.pre_fc_norm_hidden.weight", "mtp.norm.weight", "mtp.layers.0.input_layernorm.weight", "mtp.layers.0.post_attention_layernorm.weight" }) |k|
+        try Fx.putNorm(map, k, h, s);
+    try Fx.putNorm(map, "mtp.layers.0.self_attn.q_norm.weight", Fx.HEAD_DIM, s);
+    try Fx.putNorm(map, "mtp.layers.0.self_attn.k_norm.weight", Fx.HEAD_DIM, s);
+    try Fx.putW(map, "mtp.layers.0.self_attn.q_proj.weight", 2 * Fx.N_HEADS * Fx.HEAD_DIM, h, 202, s);
+    try Fx.putW(map, "mtp.layers.0.self_attn.k_proj.weight", Fx.N_KV * Fx.HEAD_DIM, h, 203, s);
+    try Fx.putW(map, "mtp.layers.0.self_attn.v_proj.weight", Fx.N_KV * Fx.HEAD_DIM, h, 204, s);
+    try Fx.putW(map, "mtp.layers.0.self_attn.o_proj.weight", h, Fx.N_HEADS * Fx.HEAD_DIM, 205, s);
+    try Fx.putW(map, "mtp.layers.0.mlp.gate_proj.weight", Fx.INTER, h, 206, s);
+    try Fx.putW(map, "mtp.layers.0.mlp.up_proj.weight", Fx.INTER, h, 207, s);
+    try Fx.putW(map, "mtp.layers.0.mlp.down_proj.weight", h, Fx.INTER, 208, s);
+    const file = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/model-mtp.safetensors", .{path}, 0);
+    defer testing.allocator.free(file);
+    try mlx.check(mlx.mlx_save_safetensors(file.ptr, map, meta));
+}
+
+const Rig = struct {
+    io: std.Io,
+    trunk: testing.TmpDir,
+    draft: testing.TmpDir,
+    head: testing.TmpDir,
+    config: model_mod.ModelConfig,
+    xfm: Transformer,
+    dm: dflash_mod.DflashModel,
+    mtp: mtp_mod.MtpModel,
+    flag: env.Override(.MLX_SERVE_DMTP),
+
+    fn open(self: *Rig) !void {
+        const a = testing.allocator;
+        const s = mlx.gpuStream();
+        self.io = std.Io.Threaded.global_single_threaded.io();
+        self.flag = env.override(.MLX_SERVE_DMTP, "1");
+        self.trunk = testing.tmpDir(.{});
+        self.draft = testing.tmpDir(.{});
+        self.head = testing.tmpDir(.{});
+        var buf: [3][512]u8 = undefined;
+        const trunk_path = buf[0][0..try self.trunk.dir.realPath(self.io, &buf[0])];
+        const draft_path = buf[1][0..try self.draft.dir.realPath(self.io, &buf[1])];
+        const head_path = buf[2][0..try self.head.dir.realPath(self.io, &buf[2])];
+        try Fx.writeTrunk(self.io, self.trunk.dir, trunk_path, s);
+        try fixture.write(self.io, self.draft.dir, draft_path, s);
+        try writeHead(head_path, s);
+        self.config = try model_mod.parseConfig(self.io, a, trunk_path);
+        self.xfm = try plugin_driver.load(self.io, a, &self.config, trunk_path, s);
+        self.dm = try dflash_mod.loadDflashQuant(self.io, a, s, draft_path, 0);
+        try self.dm.bind(&self.xfm);
+        self.xfm.config.attn_output_gate = true;
+        self.mtp = try mtp_mod.loadMtp(self.io, a, s, head_path);
+        try self.mtp.bind(&self.xfm);
+    }
+
+    fn close(self: *Rig) void {
+        self.mtp.deinit();
+        self.dm.deinit();
+        self.xfm.deinit();
+        self.config.deinit(testing.allocator);
+        self.head.cleanup();
+        self.draft.cleanup();
+        self.trunk.cleanup();
+        self.flag.restore();
+    }
+
+    fn gen(self: *Rig, tokens: []const u32, max: u32, dmtp: bool) !Generator {
+        try self.xfm.resetCache();
+        var tok: Tokenizer = undefined;
+        return Generator.initWithOptions(self.io, testing.allocator, &self.xfm, &tok, tokens, max, SamplingParams{ .temperature = 0.0 }, &.{}, if (dmtp) .{
+            .dflash_enabled = true,
+            .dflash = &self.dm,
+            .dflash_min_accepted_per_round = 0,
+            .mtp_enabled = true,
+            .mtp = .{ .qwen = &self.mtp },
+            .model_has_mtp = true,
+        } else .{ .skip_lazy_preforward = true });
+    }
+
+    fn serial(self: *Rig, out: []u32) !void {
+        var g = try self.gen(&prompt, @intCast(out.len), false);
+        defer g.deinit(testing.allocator);
+        for (out) |*t| t.* = (try g.next(testing.allocator)).?;
+    }
+};
+
+fn expectBookkeeping(g: *const Generator) !void {
+    try testing.expectEqual(prompt.len + g.generated_ids.items.len - g.unforwarded_tail, g.ctx.cache.step);
+    try testing.expectEqual(g.ctx.cache.step, g.dflash_ctx.?.absLen());
+}
+
+const HeadStep = struct {
+    t1: i32,
+    x: []f32,
+};
+
+fn headStep(g: *Generator) !HeadStep {
+    const a = testing.allocator;
+    var chain = try g.mtpChainInit(a, .{ .m_lo = 1, .m_hi = 1, .tau_ln = 0 }, g.next_token_id);
+    defer chain.deinit(a);
+    chain.keep_head_x = true;
+    try g.mtpChainBuild(&chain, 0, 1);
+    var gr = ops.Graph.init(a, g.xfm.s);
+    defer gr.deinit();
+    try ops.eval(chain.draft_arrs[0]);
+    const x = try gr.contiguous(try gr.astype(chain.head_x.?, .float32));
+    try ops.eval(x);
+    const data = mlx.mlx_array_data_float32(x).?[0..mlx.mlx_array_size(x)];
+    return .{ .t1 = mlx.mlx_array_data_int32(chain.draft_arrs[0]).?[0], .x = try a.dupe(f32, data) };
+}
+
+test "dmtp round: a round of every accepted count commits the serial greedy stream and leaves the head where a cold start would" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.open();
+    defer rig.close();
+    var want: [STREAM]u32 = undefined;
+    try rig.serial(&want);
+
+    const slots = rig.dm.dmtp.?.config.scored_slots;
+    for (0..slots + 2) |k| {
+        var g = try rig.gen(&prompt, STREAM, true);
+        defer g.deinit(a);
+        try testing.expect(g.dmtp_round and g.mtp != null);
+        try testing.expectEqual(want[0], g.next_token_id);
+
+        const p = try dmtp_round.propose(&g, a, g.next_token_id, g.ctx.cache.step);
+        defer _ = mlx.mlx_array_free(p.draft_ids);
+        try testing.expectEqualSlices(c_int, &.{ 1, @intCast(slots + 1) }, ops.shape(p.draft_ids));
+
+        var crafted: [8]i32 = undefined;
+        for (crafted[0 .. slots + 1], 1..) |*c, i| c.* = @intCast(want[i]);
+        const accept = @min(k, slots + 1);
+        if (accept <= slots) crafted[accept] = @intCast((want[1 + accept] + 1) % Fx.VOCAB);
+        const draft_ids = mlx.mlx_array_new_data(&crafted, &[_]c_int{ 1, @intCast(slots + 1) }, 2, .int32);
+        defer _ = mlx.mlx_array_free(draft_ids);
+        var ph = io_util.Stopwatch.init(g.timer.io);
+        const res = try dflash_round.dflashVerify(&g, a, .{
+            .t1 = g.next_token_id,
+            .m = slots + 1,
+            .m_draft = slots + 1,
+            .anchor_pos = g.ctx.cache.step,
+            .kv_step_snap = g.ctx.cache.step,
+            .serial = false,
+            .stochastic = false,
+            .tracing = false,
+            .ph = &ph,
+            .watch = ph,
+            .draft_ids = draft_ids,
+            .sel_path = null,
+            .draft_q = .{ .ctx = null },
+            .mtp_off0 = p.off0,
+        });
+        defer a.free(res.tokens);
+
+        try testing.expectEqual(@as(u32, @intCast(accept)), res.accepted_tokens);
+        try testing.expectEqualSlices(u32, want[0 .. 1 + accept], res.tokens);
+        try testing.expectEqual(want[1 + accept], g.next_token_id);
+        try expectBookkeeping(&g);
+        try testing.expectEqual(1 + accept, g.mtp_hist_stash.?.n);
+
+        const live = try headStep(&g);
+        defer a.free(live.x);
+        var cold_prompt: [prompt.len + STREAM]u32 = undefined;
+        @memcpy(cold_prompt[0..prompt.len], &prompt);
+        @memcpy(cold_prompt[prompt.len..][0 .. 1 + accept], want[0 .. 1 + accept]);
+        var cold = try rig.gen(cold_prompt[0 .. prompt.len + 1 + accept], STREAM, true);
+        defer cold.deinit(a);
+        try testing.expectEqual(g.next_token_id, cold.next_token_id);
+        const ref = try headStep(&cold);
+        defer a.free(ref.x);
+        try testing.expectEqual(ref.t1, live.t1);
+        var peak: f32 = 0;
+        for (ref.x) |v| peak = @max(peak, @abs(v));
+        for (ref.x, live.x) |r, l| try testing.expectApproxEqAbs(r, l, 0.05 * peak + 0.01);
+    }
+}
+
+test "dmtp round: nextDflash on the dual-anchor draft emits the serial greedy stream with the head's history in step" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.open();
+    defer rig.close();
+    var want: [STREAM]u32 = undefined;
+    try rig.serial(&want);
+
+    var g = try rig.gen(&prompt, STREAM, true);
+    defer g.deinit(a);
+    var got = std.ArrayList(u32).empty;
+    defer got.deinit(a);
+    while (true) {
+        const before = g.dflash_attempted;
+        const last = g.max_tokens -| g.completion_tokens == 1;
+        const res = (try g.nextDflash(a)) orelse break;
+        defer a.free(res.tokens);
+        try got.appendSlice(a, res.tokens);
+        try testing.expect(last or g.dflash_attempted != before);
+        try expectBookkeeping(&g);
+        if (!last) try testing.expect(g.mtp_hist_stash != null);
+    }
+    try testing.expectEqualSlices(u32, &want, got.items);
+}
+
+test "dmtp round: the block is the checkpoint's width whatever the machine cap" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var rig: Rig = undefined;
+    try rig.open();
+    defer rig.close();
+    var g = try rig.gen(&prompt, 4, true);
+    defer g.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 8), g.dflash_block_size);
+}

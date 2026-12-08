@@ -18,6 +18,7 @@ const Tokenizer = tokenizer_mod.Tokenizer;
 const dflash_mod = @import("dflash/dflash.zig");
 const plugin_driver = @import("../plugin/driver.zig");
 const lilicorr_mod = @import("dflash/lilicorr.zig");
+const dmtp_round = @import("dmtp_round.zig");
 const testing = std.testing;
 const CommittedArgmax = @import("verify.zig").CommittedArgmax;
 const DFLASH_COPY_MATCH = @import("dflash_tree.zig").DFLASH_COPY_MATCH;
@@ -234,6 +235,17 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     const stochastic = self.sampling.temperature > 0.01 and !serial;
     // Prefix snapshots keep assistant K/V without the LiLiCorr anchor.
     // A plain round supplies a fresh committed row for the next draft.
+    if (self.dmtp_round) {
+        if (serial or stochastic) return error.SpecDecodeUnsupported;
+        return try dmtp_round.run(self, allocator, .{
+            .anchor = t1,
+            .anchor_pos = anchor_pos,
+            .kv_step_snap = kv_step_snap,
+            .tracing = tracing,
+            .ph = &ph,
+            .watch = dflash_kv_watch,
+        });
+    }
     if (m_draft == 0 or (model.lilicorr != null and dctx.anchor.ctx == null))
         return try self.dflashPlainRound(allocator, t1, serial, stochastic);
     if (self.dflash_pol != null) if (try self.dflashCopyRound(allocator, t1, anchor_pos, kv_step_snap, serial, stochastic, tracing, &ph, dflash_kv_watch)) |res| return res;
@@ -591,6 +603,7 @@ pub const VerifyIn = struct {
     draft_ids: mlx.mlx_array,
     sel_path: ?*dflash_mod.SelectedPath,
     draft_q: mlx.mlx_array,
+    mtp_off0: ?usize = null,
 };
 
 /// Phases 2-4 of a DFlash round: verify `[t1, drafts]` with the layer taps, accept, roll back and commit.
@@ -646,7 +659,14 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     // back the recurrent state without re-forwarding (mirrors nextMtp).
     self.ctx.ple_defer = true;
     self.ctx.capture_ssm_seq = self.ctx.ssm_entries != null;
-    var verify_logits = xfm.forwardWith(&self.ctx, verify_input) catch |e| {
+    var head_hidden = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(head_hidden);
+    var verify_hidden_all = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(verify_hidden_all);
+    var verify_logits = (if (r.mtp_off0 != null)
+        xfm.forwardWithCaptureAll(&self.ctx, verify_input, &head_hidden, &verify_hidden_all)
+    else
+        xfm.forwardWith(&self.ctx, verify_input)) catch |e| {
         self.ctx.ple_defer = false;
         self.ctx.capture_ssm_seq = false;
         xfm.discardDeferredPle(&self.ctx);
@@ -901,6 +921,8 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
             try mlx.check(mlx.mlx_async_eval(eval_vec));
         }
     }
+
+    if (r.mtp_off0) |off0| try dmtp_round.commitHead(self, allocator, t1, drafts, accepted, verify_hidden_all, off0);
 
     const tokens = try allocator.alloc(u32, n_commit);
     tokens[0] = t1;
