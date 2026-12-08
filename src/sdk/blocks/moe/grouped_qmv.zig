@@ -348,10 +348,12 @@ pub fn randBank(rnd: std.Random, e: c_int, n: c_int, k: c_int, bits: u32, gs: u3
 }
 
 fn hostCode(words: []const u32, row_words: usize, row: usize, j: usize, bits: u32) f32 {
-    const per_word: usize = 32 / bits;
-    const word = words[row * row_words + j / per_word];
-    const shift: u5 = @intCast((j % per_word) * bits);
-    return @floatFromInt((word >> shift) & ((@as(u32, 1) << @intCast(bits)) - 1));
+    const bit_pos = j * bits;
+    const base = row * row_words + bit_pos / 32;
+    const shift: u6 = @intCast(bit_pos % 32);
+    const hi: u64 = if (shift + bits > 32) words[base + 1] else 0;
+    const joined = (@as(u64, words[base]) | (hi << 32)) >> shift;
+    return @floatFromInt(joined & ((@as(u64, 1) << @intCast(bits)) - 1));
 }
 
 fn hostProject(words: []const u32, scales: []const f32, biases: []const f32, e: usize, n_rows: usize, k: usize, bits: u32, gs: usize, x: []const f32, out: []f32) void {
@@ -368,10 +370,11 @@ fn hostProject(words: []const u32, scales: []const f32, biases: []const f32, e: 
     }
 }
 
-pub const HostScales = struct { gate: ?[]const f32 = null, up: ?[]const f32 = null };
+pub const HostScales = struct { gate: ?[]const f32 = null, up: ?[]const f32 = null, down_bits: ?u32 = null };
 
 pub fn hostRoutedMoe(a: std.mem.Allocator, s: mlx.mlx_stream, x: []const f32, inds: []const u32, scores: []const f32, g: Bank, u: Bank, d: Bank, bits: u32, gs: u32, rows: usize, hidden: usize, inter: usize, scales: HostScales) ![]f32 {
-    if (bits != 4 and bits != 8) return error.OracleBits;
+    if (bits < 2 or bits > 8) return error.OracleBits;
+    const down_bits = scales.down_bits orelse bits;
     const topk: usize = 8;
     inline for (.{ g.w, u.w, d.w }) |w| try mlx.check(mlx.mlx_array_eval(w));
     const gw = mlx.mlx_array_data_uint32(g.w).?[0..mlx.mlx_array_size(g.w)];
@@ -413,7 +416,7 @@ pub fn hostRoutedMoe(a: std.mem.Allocator, s: mlx.mlx_stream, x: []const f32, in
                 uv.* *= su[e];
             };
             for (gate, up) |*gv, uv| gv.* = gv.* / (1.0 + @exp(-gv.*)) * uv;
-            hostProject(dw, dsc, dbi, e, hidden, inter, bits, gs, gate, down);
+            hostProject(dw, dsc, dbi, e, hidden, inter, down_bits, gs, gate, down);
             for (acc, down) |*av, dv| av.* += @as(f64, scores[r * topk + k]) * dv;
         }
         for (out[r * hidden ..][0..hidden], acc) |*o, av| o.* = @floatCast(av);
