@@ -860,7 +860,7 @@ test "lane_qmm: past 128 rows a weight tiled in place gives MLX's qmm bits at 4,
 }
 
 /// `x` with each 64-group quantized to int8 as the int8 prefill does (`rint(x * 127 / amax)` in f32), dequantized, in f32.
-fn int8Activation(x: mlx.mlx_array, k: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+pub fn int8Activation(x: mlx.mlx_array, k: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
     const rows = @divExact(@as(c_int, @intCast(mlx.mlx_array_size(x))), k);
     var t: [9]mlx.mlx_array = undefined;
     for (&t) |*a| a.* = mlx.mlx_array_new();

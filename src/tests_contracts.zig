@@ -110,6 +110,7 @@ test {
     _ = @import("sdk/blocks/attention/row_attn.zig");
     _ = @import("sdk/blocks/qmm/qmv_nax2.zig");
     _ = @import("sdk/blocks/moe/gather_qmm_nax.zig");
+    _ = @import("sdk/blocks/moe/gather_qmm_int8.zig");
     _ = @import("sdk/blocks/qmm/qmm_int8.zig");
     _ = @import("sdk/blocks/dit/w8a8.zig");
     _ = @import("sdk/blocks/dit/int8_attn.zig");
