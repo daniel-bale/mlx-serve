@@ -1,0 +1,28 @@
+name: Build Qwen4 test app
+on:
+  push:
+    branches: [build/qwen4-main-app]
+permissions:
+  contents: read
+jobs:
+  app:
+    runs-on: macos-26
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: ./.github/actions/zig-stage
+      - name: Build ad-hoc app
+        run: FAST_DEV=1 bash app/build.sh
+      - name: Verify and archive bundle
+        run: |
+          codesign --verify --deep --strict app/MLX-Serve.app
+          app/MLX-Serve.app/Contents/MacOS/mlx-serve --version
+          ditto -c -k --sequesterRsrc --keepParent app/MLX-Serve.app MLX-Serve.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MLX-Serve-Qwen4-main
+          path: MLX-Serve.zip
+          retention-days: 7
