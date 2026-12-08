@@ -377,7 +377,7 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         return e;
     };
     defer _ = mlx.mlx_array_free(res);
-    if (ec) |e| e.int8_moe.stageFrom(&ctx.int8_moe);
+    if (f.mode == .prefill) if (ec) |e| e.int8_moe.stageFrom(&ctx.int8_moe);
     if (sc.own) |o| o.pos = offset;
     if (ctx.ple_pending) |p| out.owed = if (p.gpu) .history else .input;
     if (f.logits == .none) {

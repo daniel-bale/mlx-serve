@@ -497,7 +497,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     } else if (do_sort) {
         gather_qmv_rows.moeStats().moe_sorted_layers +%= 1;
         cost_arm = 2;
-        self.int8_moe_asked |= gqmm_int8.asked(B * S, self.verifyFeatureEnabled(.routing, skip_shared, B, S));
+        self.int8_moe_asked |= gqmm_int8.asked(self.verifyFeatureEnabled(.routing, skip_shared, B, S));
         // ── Global-sort prefill path ──
 
         // Flatten inds → [N] where N = B*S*K
@@ -729,9 +729,12 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                     Once.verify_logged = true;
                     log.info("[mtp-verify] fused expert reduction verify engaged (tokens={d})\n", .{B * S});
                 }
-            } else if (!Once.prefill_logged) {
-                Once.prefill_logged = true;
-                log.info("[moe] fused prefill weighted sum engaged (tokens={d})\n", .{B * S});
+            } else {
+                verify_projection.moe_prefill_reduce_calls +%= 1;
+                if (!Once.prefill_logged) {
+                    Once.prefill_logged = true;
+                    log.info("[moe] fused prefill weighted sum engaged (tokens={d})\n", .{B * S});
+                }
             }
         } else {
             // Inverse permute → original order, then reshape back to [B,S,K,hidden].

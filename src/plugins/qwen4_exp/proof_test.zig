@@ -773,7 +773,7 @@ test "qwen4_exp plugin: DFlash next_layer_mix capture fills every slot including
 
 const gqmm_int8 = @import("../../sdk/blocks/moe/gather_qmm_int8.zig");
 const verify_qmm_nax = @import("../../sdk/blocks/linear/verify_qmm_nax.zig");
-const moe_verify = @import("../../sdk/blocks/moe/verify_kernels.zig");
+const verify_projection = @import("../../sdk/blocks/linear/verify_projection.zig");
 
 fn hostF32(a: Array) ![]f32 {
     var f = mlx.mlx_array_new();
@@ -816,9 +816,10 @@ fn bank8(experts: c_int, n: c_int, k: c_int, seed: u64) !Bank8 {
     var q = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(q);
     try mlx.check(mlx.mlx_quantize(&q, wf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, s));
-    const b: Bank8 = .{ .w = mlx.mlx_array_new(), .sc = mlx.mlx_array_new(), .bi = mlx.mlx_array_new() };
-    errdefer freeBank8(b);
-    var parts = [_]Array{ b.w, b.sc, b.bi };
+    var parts = [_]Array{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+    errdefer for (parts) |part| {
+        _ = mlx.mlx_array_free(part);
+    };
     for (&parts, 0..) |*part, i| {
         try mlx.check(mlx.mlx_vector_array_get(part, q, i));
         try mlx.check(mlx.mlx_array_eval(part.*));
@@ -870,32 +871,17 @@ fn relRmsRows(got: []const f32, want: []const f64, stride: usize, hidden: usize)
 }
 
 const MoeControl = enum { supported, four_bit_banks, gate_scale };
-const MoeDims = struct { hidden: usize, inter: usize, experts: usize, topk: usize, stride: usize, fused: bool };
+const MoeDims = struct { hidden: usize, inter: usize, experts: usize, topk: usize, stride: usize };
 
-fn fusedReduceServes(tokens: usize, topk: usize, hidden: usize) !bool {
-    const s = mlx.gpuStream();
-    const rows: c_int = @intCast(tokens * topk);
-    const zero = mlx.mlx_array_new_float(0);
-    defer _ = mlx.mlx_array_free(zero);
-    var down = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(down);
-    try mlx.check(mlx.mlx_full(&down, &[_]c_int{ rows, @intCast(hidden) }, 2, zero, .bfloat16, s));
-    var inverse = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(inverse);
-    try mlx.check(mlx.mlx_arange(&inverse, 0, @floatFromInt(rows), 1, .uint32, s));
-    var scores = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(scores);
-    try mlx.check(mlx.mlx_full(&scores, &[_]c_int{ 1, @intCast(tokens), @intCast(topk) }, 3, zero, .bfloat16, s));
-    const reduced = (try moe_verify.moePrefillExpertReduce(s, down, inverse, scores)) orelse return false;
-    _ = mlx.mlx_array_free(reduced);
-    return true;
+fn reduceFused(topk: usize, hidden: usize) bool {
+    if (mlx.cudaAvailable()) return hidden % 8 == 0 and hidden / 8 <= 1024;
+    return (topk == 10 and hidden == 2560) or (topk == 8 and (hidden == 2048 or hidden == 4096));
 }
 
 fn composedCase(dims: MoeDims, control: MoeControl) !void {
     const nax = verify_qmm_nax.verifyQmmNaxAvailable();
     const tokens = 512;
     const modes = [_]gqmm_int8.Arms{ .{}, .{ .gate_up = true }, .{ .down = true }, .{ .gate_up = true, .down = true } };
-    try testing.expectEqual(dims.fused, try fusedReduceServes(tokens, dims.topk, dims.hidden));
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const t = try Twin.open(try fixture.filesWith(arena.allocator(), 77, .q4, .{ .gate_expert_scale = if (control == .gate_scale) 1.5 else null }));
@@ -903,6 +889,7 @@ fn composedCase(dims: MoeDims, control: MoeControl) !void {
     const mw = &t.xfm.moe_layers[0].mlp.moe;
     const bound = mw.*;
     defer mw.* = bound;
+    mw.shared_expert_gate_w = null;
     const cfg_bound = .{ t.xfm.config.num_experts, t.xfm.config.num_experts_per_tok };
     defer {
         t.xfm.config.num_experts = cfg_bound[0];
@@ -987,10 +974,12 @@ fn composedCase(dims: MoeDims, control: MoeControl) !void {
         gqmm_int8.setArms(arms);
         defer gqmm_int8.setArms(.{});
         gqmm_int8.resetCounters();
-        const y = try t.xfm.moeMLP2WithRouter(x, x, mw, null, true);
+        const reduced_before = verify_projection.moe_prefill_reduce_calls;
+        const y = try t.xfm.moeMLP2WithRouter(x, x, mw, null, false);
         defer _ = mlx.mlx_array_free(y);
         const got = try hostF32(y);
         defer testing.allocator.free(got);
+        try testing.expectEqual(@as(u64, @intFromBool(reduceFused(dims.topk, dims.hidden))), verify_projection.moe_prefill_reduce_calls - reduced_before);
         const lossy = control != .four_bit_banks and nax and arms.any();
         try testing.expect(relRmsRows(got, want, dims.stride, dims.hidden) < @as(f64, if (lossy) 0.05 else 0.03));
         if (!arms.any()) {
@@ -1009,14 +998,14 @@ fn composedCase(dims: MoeDims, control: MoeControl) !void {
 test "qwen4_exp int8 moe: every arm mode, bank layout and per-expert scale returns the independent weighted top-k sum" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     for ([_]MoeControl{ .supported, .four_bit_banks, .gate_scale }) |control| {
-        try composedCase(.{ .hidden = 64, .inter = 128, .experts = 4, .topk = 2, .stride = 1, .fused = false }, control);
+        try composedCase(.{ .hidden = 64, .inter = 128, .experts = 4, .topk = 2, .stride = 1 }, control);
     }
 }
 
-test "qwen4_exp int8 moe: eight routed contributions through the fused reducer at hidden 2048 and the explicit one at 2112" {
+test "qwen4_exp int8 moe: eight routed contributions through the reducer production prefill selects at hidden 2048 and 2112" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    try composedCase(.{ .hidden = 2048, .inter = 64, .experts = 16, .topk = 8, .stride = 8, .fused = true }, .supported);
-    try composedCase(.{ .hidden = 2112, .inter = 64, .experts = 16, .topk = 8, .stride = 8, .fused = false }, .supported);
+    try composedCase(.{ .hidden = 2048, .inter = 64, .experts = 16, .topk = 8, .stride = 8 }, .supported);
+    try composedCase(.{ .hidden = 2112, .inter = 64, .experts = 16, .topk = 8, .stride = 8 }, .supported);
 }
 
 const declined_line = "[moe-int8] prefill chunks={d} | 0+1024 x{d} gate_up=[] down=[] gate_up_declined=[0-3] down_declined=[0-3]";
@@ -1041,18 +1030,18 @@ test "qwen4_exp int8 moe: three grouped 1024-token slots each stage their own sp
     var made: usize = 0;
     defer for (slots[0..made]) |sl| sl.deinit(testing.allocator);
     var ids: [3][1024]i32 = undefined;
-    var rows: [3]Array = undefined;
+    var rows: [3]Array = @splat(.{ .ctx = null });
+    defer for (rows) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
     var ctxs: [3]*ForwardCtx = undefined;
     for (&slots, 0..) |*sl, r| {
-        sl.* = try fwd.Qwen4TestSlot.init(testing.allocator, n_layers);
-        made += 1;
         for (&ids[r], 0..) |*v, i| v.* = @intCast(1 + (i * 7 + r * 13) % 127);
         rows[r] = mlx.mlx_array_new_data(@ptrCast(&ids[r]), &[_]c_int{ 1, 1024 }, 2, .int32);
+        sl.* = try fwd.Qwen4TestSlot.init(testing.allocator, n_layers);
+        made += 1;
         ctxs[r] = &sl.*.ctx;
     }
-    defer for (rows) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
     var out: [3]Array = undefined;
     try t.xfm.forwardQwen4PrefillRows(&rows, &ctxs, &out);
     for (out) |a| _ = mlx.mlx_array_free(a);

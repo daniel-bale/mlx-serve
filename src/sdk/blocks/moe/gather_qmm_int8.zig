@@ -30,8 +30,8 @@ pub const COST_DOWN: u8 = 16;
 
 pub const MIN_TOKENS: c_int = 512;
 
-pub fn asked(tokens: c_int, verify_rows: bool) u8 {
-    if (verify_rows or tokens < MIN_TOKENS) return 0;
+pub fn asked(verify_rows: bool) u8 {
+    if (verify_rows) return 0;
     const set = arms();
     return (if (set.gate_up) COST_GATE_UP else 0) | (if (set.down) COST_DOWN else 0);
 }
@@ -84,6 +84,7 @@ pub const Trace = struct {
     }
 
     pub fn stageFrom(self: *Trace, o: *const Trace) void {
+        self.lost +|= o.lost;
         for (o.staged[0..o.n_staged]) |r| {
             if (self.n_staged == self.staged.len) {
                 self.lost +|= 1;
@@ -558,6 +559,29 @@ test "int8 moe trace: a full meter buffer reports what it left out, and a full r
     const taken = t.take().?;
     try testing.expectEqual(@as(u32, 3), taken.lost);
     try testing.expectEqual(@as(?Trace, null), t.take());
+}
+
+test "int8 moe trace: a layer past the record and a staged hand-over keep their loss count" {
+    var local: Trace = .{};
+    local.note(0, 600, Trace.MAX_LAYER, COST_DOWN, COST_DOWN);
+    local.note(0, 600, 1, COST_DOWN, COST_DOWN);
+    var engine: Trace = .{};
+    engine.stageFrom(&local);
+    engine.commit();
+    var buf: [512]u8 = undefined;
+    try testing.expectEqualStrings("[moe-int8] prefill chunks=1 | 0+600 x1 gate_up=[] down=[1] | lost=1", engine.line(&buf).text);
+}
+
+test "int8 moe trace: a span below the width floor is asked and declined, a verify block is not asked" {
+    setArms(.{ .down = true });
+    defer setArms(.{});
+    try testing.expectEqual(COST_DOWN, asked(false));
+    try testing.expectEqual(@as(u8, 0), asked(true));
+    var t: Trace = .{};
+    for (0..2) |layer| t.note(0, 511, layer, asked(false), 0);
+    t.commit();
+    var buf: [512]u8 = undefined;
+    try testing.expectEqualStrings("[moe-int8] prefill chunks=1 | 0+511 x1 gate_up=[] down=[] down_declined=[0-1]", t.line(&buf).text);
 }
 
 test "int8 moe trace: the chunk is committed before the tail that follows it" {
