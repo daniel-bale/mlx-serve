@@ -1043,6 +1043,7 @@ const Dispatched = struct { ids: [DISPATCH_TOKENS]u32 = undefined, rounds: u64 =
 fn dispatched(p: *Pair, dm: ?*dflash_mod.DflashModel, joint: bool) !Dispatched {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
+    try p.xfm.resetCache();
     const flag = env.override(.MLX_SERVE_DFLASH_JOINT_COPY, if (joint) "1" else null);
     defer flag.restore();
     var prompt: [49]u32 = undefined;
@@ -1098,7 +1099,8 @@ test "qwen3_5 served: the production dispatch with the joint round on equals ser
     try testing.expectEqualSlices(u32, &serial.ids, &one.ids);
     try testing.expectEqual(@as(u64, 0), off.rounds);
     try testing.expect(one.rounds > 0);
-    try testing.expect(one.displaced <= one.rounds and one.kept <= one.rounds);
+    try testing.expect(one.displaced <= one.rounds);
+    try testing.expectEqual(@as(u64, 0), one.kept);
     std.debug.print("joint dispatch: rounds {d}, displaced {d}, copied rows kept {d}\n", .{ one.rounds, one.displaced, one.kept });
 }
 
