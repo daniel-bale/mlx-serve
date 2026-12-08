@@ -90,7 +90,6 @@ pub fn verifyExpertReduce(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.m
     return expertReduceApply(s, down, inverse, scores, &verify_expert_reduce_cfgs);
 }
 
-/// Expert-grouped batched decode reduction (`[B, 1, TOPK]` + `[B * TOPK, H]` -> `[B, 1, H]`).
 pub fn groupedExpertReduce(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.mlx_array, scores: mlx.mlx_array) !?mlx.mlx_array {
     if (scores.ctx == null) return null;
     const ss = mlx.getShape(scores);

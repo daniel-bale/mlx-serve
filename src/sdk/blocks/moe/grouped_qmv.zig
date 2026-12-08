@@ -1,5 +1,3 @@
-//! sdk/blocks/moe/grouped_qmv: expert-grouped affine MoE (route, gate+up, down; the reduce is in verify_kernels).
-
 const std = @import("std");
 const builtin = @import("builtin");
 const env = @import("../../../env.zig");

@@ -1,6 +1,3 @@
-//! Kernel contract registrations and drift guards for expert-grouped affine MoE decode
-//! (`grouped_route`, `grouped_gateup`, `grouped_down`).
-
 const std = @import("std");
 const builtin = @import("builtin");
 const mlx = @import("../../../mlx/ffi.zig");
@@ -93,8 +90,6 @@ fn buildRouteTables(a: std.mem.Allocator, inds: []const u32, e_max: usize) !stru
     return .{ .inverse = inverse, .sorted_rows = sorted_rows, .tiles = tiles, .tile_count = tb };
 }
 
-// ── grouped_route ──
-
 const Route = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &route_launch,
@@ -185,8 +180,6 @@ const Route = struct {
         return null;
     }
 };
-
-// ── grouped_gateup & grouped_down ──
 
 const ProjPart = enum { gateup, down };
 
@@ -323,7 +316,6 @@ const GroupedProj = struct {
             host.uniformInto(rng, self.x, lo, 2.0, DT);
         }
 
-        // Guarantee tile counts C=1, 2, 3, 4 on experts 0..3; remaining slots random across ne.
         const m = shape.rows * TOPK;
         self.inds = try a.alloc(u32, m);
         const prefix = [_]u32{ 0, 0, 0, 0, 1, 1, 1, 2, 2, 3 };
@@ -341,7 +333,6 @@ const GroupedProj = struct {
             const n = shape.n;
             const grps = shape.k / self.gs;
             if (self.part == .gateup) {
-                // Keep gate > 0 on cols 1..2 so +/-Inf on up doesn't hit 0*Inf.
                 @memset(self.banks[0].biases[(1 * n + (1 % n)) * grps ..][0..grps], 1.0);
                 @memset(self.banks[0].biases[(2 * n + (2 % n)) * grps ..][0..grps], 1.0);
                 self.banks[0].scales[0] = std.math.nan(f64);
@@ -576,8 +567,6 @@ pub fn register(set: *kc.Set) !void {
     }
 }
 
-// ── tests ──
-
 fn checkChainedDrift(a: std.mem.Allocator, b: usize, bits: u32, gs: usize, seed: u64) !void {
     const h: usize = 2048;
     const i_dim: usize = 512;
@@ -671,7 +660,6 @@ test "kernel contract moe: grouped affine launches match wrappers and pass gates
     gq.setGroupedOverride(true);
     defer gq.setGroupedOverride(null);
 
-    // 1. Register and run gates 1-4 across all affine widths (2..8b) and rows=64 shapes.
     var set = kc.Set.init(a);
     defer set.deinit();
     try register(&set);
@@ -682,7 +670,6 @@ test "kernel contract moe: grouped affine launches match wrappers and pass gates
     try std.testing.expectEqual(set.kernels.items.len, t.passed);
     try std.testing.expectEqual(@as(usize, 0), t.problems());
 
-    // 2. Drift guard: chained grouped_route -> grouped_gateup -> grouped_down -> groupedExpertReduce equals moeGrouped at 4-bit, 8-bit, and B=64.
     try checkChainedDrift(a, 8, 4, 64, 29);
     try checkChainedDrift(a, 8, 8, 64, 31);
     try checkChainedDrift(a, 64, 4, 64, 41);
