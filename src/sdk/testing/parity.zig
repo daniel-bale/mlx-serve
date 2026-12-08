@@ -399,3 +399,38 @@ pub fn bf16BitEqual(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !bool
     try mlx.check(mlx.mlx_array_item_bool(&same, eq));
     return same;
 }
+
+pub const RowMismatch = struct { row: usize, col: usize };
+
+pub fn rowsWithin(got: []const f32, want: []const f32, rows: usize, atol: f32, rtol: f32) ?RowMismatch {
+    if (rows == 0 or got.len != want.len or got.len % rows != 0) return .{ .row = 0, .col = 0 };
+    const cols = got.len / rows;
+    for (0..rows) |r| {
+        var peak: f32 = 0;
+        for (want[r * cols ..][0..cols], 0..) |w, c| {
+            if (!std.math.isFinite(w) or !std.math.isFinite(got[r * cols + c])) return .{ .row = r, .col = c };
+            peak = @max(peak, @abs(w));
+        }
+        const bound = atol + rtol * peak;
+        for (want[r * cols ..][0..cols], got[r * cols ..][0..cols], 0..) |w, g, c| {
+            if (!(@abs(g - w) <= bound)) return .{ .row = r, .col = c };
+        }
+    }
+    return null;
+}
+
+test "rowsWithin: tolerance is per row and a NaN or a swapped row fails" {
+    const want = [_]f32{ 1, 2, 3, 4, 100, 200, 300, 400 };
+    try std.testing.expectEqual(@as(?RowMismatch, null), rowsWithin(&want, &want, 2, 1e-3, 1e-2));
+    var near = want;
+    near[5] = 201;
+    try std.testing.expectEqual(@as(?RowMismatch, null), rowsWithin(&near, &want, 2, 1e-3, 1e-2));
+    var small = want;
+    small[1] = 2.5;
+    try std.testing.expectEqual(RowMismatch{ .row = 0, .col = 1 }, rowsWithin(&small, &want, 2, 1e-3, 1e-2).?);
+    const all_nan: [8]f32 = @splat(std.math.nan(f32));
+    try std.testing.expectEqual(RowMismatch{ .row = 0, .col = 0 }, rowsWithin(&all_nan, &want, 2, 1e-3, 1e-2).?);
+    const swapped = [_]f32{ 100, 200, 300, 400, 1, 2, 3, 4 };
+    try std.testing.expectEqual(RowMismatch{ .row = 0, .col = 0 }, rowsWithin(&swapped, &want, 2, 1e-3, 1e-2).?);
+    try std.testing.expect(rowsWithin(want[0..6], &want, 2, 1e-3, 1e-2) != null);
+}

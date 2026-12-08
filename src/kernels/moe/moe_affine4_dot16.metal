@@ -67,14 +67,22 @@ struct mlxserve_q16 {
 template <int BITS>
 inline mlxserve_q16 mlxserve_aff_load16(const device uint32_t* p, size_t chunk) {
   if constexpr (BITS == 4) {
-    const uint2 w = ((const device uint2*)p)[chunk];
-    return { ulong(w.x), ulong(w.y) };
+    if ((ulong(p) & 7ul) == 0ul) {
+      const uint2 w = ((const device uint2*)p)[chunk];
+      return { ulong(w.x), ulong(w.y) };
+    }
+    return { ulong(p[chunk * 2]), ulong(p[chunk * 2 + 1]) };
   } else if constexpr (BITS == 3) {
     const device ushort* wp = (const device ushort*)p + chunk * 3;
     const uint u0 = wp[0], u1 = wp[1], u2 = wp[2];
     return { ulong(u0 | (u1 << 16)), ulong((u1 >> 8) | (u2 << 8)) };
   } else if constexpr (BITS == 8) {
-    const uint4 w = ((const device uint4*)p)[chunk];
+    uint4 w;
+    if ((ulong(p) & 15ul) == 0ul) {
+      w = ((const device uint4*)p)[chunk];
+    } else {
+      w = uint4(p[chunk * 4], p[chunk * 4 + 1], p[chunk * 4 + 2], p[chunk * 4 + 3]);
+    }
     return { ulong(w.x) | (ulong(w.y) << 32), ulong(w.z) | (ulong(w.w) << 32) };
   } else if constexpr (BITS == 2) {
     const uint w = p[chunk];
@@ -104,5 +112,16 @@ inline float mlxserve_aff_dot8x2_grouped(ulong lo, ulong hi, thread const float*
            ((float(b1.x) * x[12] + float(b1.y) * x[13]) + (float(b1.z) * x[14] + float(b1.w) * x[15]));
   } else {
     return mlxserve_aff_dot8x2<BITS>(lo, hi, x);
+  }
+}
+
+inline void mlxserve_load_x16(const device ushort* u, thread uint4& a, thread uint4& b) {
+  if ((ulong(u) & 15ul) == 0ul) {
+    const device uint4* q = (const device uint4*)u;
+    a = q[0];
+    b = q[1];
+  } else {
+    a = uint4(uint(u[0]) | (uint(u[1]) << 16), uint(u[2]) | (uint(u[3]) << 16), uint(u[4]) | (uint(u[5]) << 16), uint(u[6]) | (uint(u[7]) << 16));
+    b = uint4(uint(u[8]) | (uint(u[9]) << 16), uint(u[10]) | (uint(u[11]) << 16), uint(u[12]) | (uint(u[13]) << 16), uint(u[14]) | (uint(u[15]) << 16));
   }
 }

@@ -1,8 +1,4 @@
-//! Expert-grouped affine MoE decode kernels (`B = minRowsForBits..MAX_SLOTS` dispatch, kernel accepts `2..64`, `S = 1`, `2/3/4/5/6/8`-bit at `g32/g64/g128`):
-//! 1. `grouped_route`: histogram + prefix scan + scatter `(eid, start, count <= 4)` tiles.
-//! 2. `grouped_gateup`: fused gate+up+SwiGLU sharing weight loads across `1..4` slots per tile.
-//! 3. `grouped_down`: down-projection over grouped activations sharing weight loads across `1..4` slots per tile.
-//! 4. `verify_kernels.groupedExpertReduce`: unsort, score-weight, and reduce `[B*K, H]` -> `[B, 1, H]`.
+//! sdk/blocks/moe/grouped_qmv: expert-grouped affine MoE (route, gate+up, down; the reduce is in verify_kernels).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -15,24 +11,12 @@ const moe_affine4 = @import("moe_affine4.zig");
 const testing = std.testing;
 const swigluSigTable = @import("../mlp/fused_activations.zig").swigluSigTable;
 const groupedExpertReduce = @import("verify_kernels.zig").groupedExpertReduce;
-const attn256MaxDiff = @import("../attention/attn256.zig").attn256MaxDiff;
 const gatherQmvGateUpRows = @import("gather_qmv_rows.zig").gatherQmvGateUpRows;
 const gatherQmvDownReduceRows = @import("down_reduce.zig").gatherQmvDownReduceRows;
 const moeRowsFusedEnabled = @import("gather_qmv_rows.zig").moeRowsFusedEnabled;
-const testRandUniformBf16 = @import("../../testing/parity.zig").testRandUniformBf16;
+const parity = @import("../../testing/parity.zig");
+const testRandUniformBf16 = parity.testRandUniformBf16;
 
-/// Token-row floor for 2..6-bit affine packs: `rows <= 8` stays on the 2-dispatch
-/// `gatherQmv*Rows` path, and `rows >= 9` replaces the composed sorted `gather_qmm` chain.
-pub const MIN_ROWS: c_int = 9;
-
-/// Token-row floor when any projection is 8-bit: sorted `gather_qmm` wins below full tile
-/// saturation, so 8-bit engages expert-grouped dispatch only at `MAX_SLOTS`.
-pub const MIN_ROWS_8BIT: c_int = 64;
-
-/// Per-width dispatch floor: `MIN_ROWS_8BIT` when any projection is 8-bit, `MIN_ROWS` for 2..6-bit.
-pub fn minRowsForBits(gu_bits: u32, dn_bits: u32) c_int {
-    return if (gu_bits >= 8 or dn_bits >= 8) MIN_ROWS_8BIT else MIN_ROWS;
-}
 pub const MAX_TILE: c_int = 4;
 pub const MAX_SLOTS: c_int = 64;
 pub const MAX_INDICES: c_int = 512;
@@ -69,25 +53,17 @@ pub fn groupedEnabled() bool {
     return moeRowsFusedEnabled();
 }
 
-/// Affine layouts served by `grouped_gateup` and `grouped_down`: 2..8-bit codes at group size 32, 64, or 128.
 pub fn servesQuant(mode: QuantMode, bits: u32, group_size: u32) bool {
     return mode == .affine and
         moe_affine4.servesBits(@intCast(bits)) and
         (group_size == 32 or group_size == 64 or group_size == 128);
 }
 
-fn quantServed(gate_qp: anytype, up_qp: anytype, down_qp: anytype, has_gate_scale: bool) bool {
-    if (!groupedEnabled() or has_gate_scale) return false;
+fn quantServed(gate_qp: anytype, up_qp: anytype, down_qp: anytype, has_expert_scale: bool) bool {
+    if (!groupedEnabled() or has_expert_scale) return false;
     if (gate_qp.mode != up_qp.mode or gate_qp.bits != up_qp.bits or gate_qp.group_size != up_qp.group_size) return false;
     return servesQuant(gate_qp.mode, gate_qp.bits, gate_qp.group_size) and
         servesQuant(down_qp.mode, down_qp.bits, down_qp.group_size);
-}
-
-/// Dispatch eligibility checked by callers before invoking `moeGrouped`.
-pub fn eligible(rows: c_int, gate_qp: anytype, up_qp: anytype, down_qp: anytype, has_gate_scale: bool) bool {
-    if (!quantServed(gate_qp, up_qp, down_qp, has_gate_scale)) return false;
-    const min_rows = minRowsForBits(gate_qp.bits, down_qp.bits);
-    return rows >= min_rows and rows <= MAX_SLOTS;
 }
 
 pub const VERIFY_MAX_ROWS: c_int = 8;
@@ -99,13 +75,12 @@ pub fn setVerifyArmOverride(v: ?bool) void {
     if (builtin.is_test) verify_arm_override = v;
 }
 
-pub fn eligibleVerify(batch: c_int, seq: c_int, gate_qp: anytype, up_qp: anytype, down_qp: anytype, has_gate_scale: bool) bool {
+pub fn eligibleVerify(batch: c_int, seq: c_int, gate_qp: anytype, up_qp: anytype, down_qp: anytype, has_expert_scale: bool) bool {
     const armed = if (builtin.is_test and verify_arm_override != null) verify_arm_override.? else env.onCached(&verify_arm_cache, .MLX_SERVE_MOE_GROUPED_VERIFY);
     if (!armed or batch != 1 or seq < 2 or seq > VERIFY_MAX_ROWS) return false;
-    return quantServed(gate_qp, up_qp, down_qp, has_gate_scale);
+    return quantServed(gate_qp, up_qp, down_qp, has_expert_scale);
 }
 
-/// Tile geometry for `grouped_gateup` and `grouped_down`.
 pub const gateup_rows_per_sg: c_int = 2;
 pub const gateup_sgs_per_tg: c_int = 4;
 pub const down_rows_per_sg: c_int = 2;
@@ -130,8 +105,6 @@ fn getOut(ov: mlx.mlx_vector_array, idx: usize) !mlx.mlx_array {
     return a;
 }
 
-/// Expert-grouped affine MoE decode (`B = 2..MAX_SLOTS`, `S = 1`; production callers gate dispatch via `eligible` at `minRowsForBits..MAX_SLOTS`).
-/// `x` may be `[B, H]` or `[B, 1, H]` bf16; returns `[B, 1, H]` bf16, or `null` if ineligible.
 pub fn moeGrouped(
     s: mlx.mlx_stream,
     x: mlx.mlx_array,
@@ -185,7 +158,6 @@ pub fn moeGrouped(
     const gw_words: c_int = @intCast(@divExact(@as(u32, @intCast(H)) * gu_bits, 32));
     const dw_words: c_int = @intCast(@divExact(@as(u32, @intCast(I)) * dn_bits, 32));
     if (gwsh[2] != gw_words or dwsh[2] != dw_words) return null;
-    // `groupedExpertReduce` supports `topk == 8` with `hidden in {2048, 4096}` only.
     if (H != 2048 and H != 4096) return null;
     const gu_grps: c_int = @divExact(H, @as(c_int, @intCast(gu_gs)));
     const dn_grps: c_int = @divExact(I, @as(c_int, @intCast(dn_gs)));
@@ -227,8 +199,7 @@ pub fn moeGrouped(
         try mlx.check(mlx.mlx_contiguous(&scores_3d, scores, false, s));
     } else return null;
 
-    // 1. Histogram + prefix scan + scatter tiles
-    const e_max: c_int = if (E <= 256) 256 else 512;
+    const e_max: c_int = E;
     const rkey = RouteCfgKey{ .m = M, .topk = topk, .e_max = e_max };
     if (route_cfg == null or !std.meta.eql(route_cfg_key, rkey)) {
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -261,7 +232,6 @@ pub fn moeGrouped(
     const tile_count = try getOut(r_out, 3);
     defer _ = mlx.mlx_array_free(tile_count);
 
-    // 2. Expert-grouped gate+up+SwiGLU: [B, H] -> [M, I]
     const gu_rps = gateup_rows_per_sg;
     const gu_spt = gateup_sgs_per_tg;
     const gu_key = ProjCfgKey{ .m = M, .k = H, .n = I, .bits = gu_bits, .gs = gu_gs, .rows_per_sg = gu_rps, .sgs_per_tg = gu_spt };
@@ -303,7 +273,6 @@ pub fn moeGrouped(
     const act_grouped = try getOut(gu_ov, 0);
     defer _ = mlx.mlx_array_free(act_grouped);
 
-    // 3. Expert-grouped down projection: [M, I] -> [M, H]
     const dn_rps = down_rows_per_sg;
     const dn_spt = down_sgs_per_tg;
     const dn_key = ProjCfgKey{ .m = M, .k = I, .n = H, .bits = dn_bits, .gs = dn_gs, .rows_per_sg = dn_rps, .sgs_per_tg = dn_spt };
@@ -344,149 +313,212 @@ pub fn moeGrouped(
     const down_grouped = try getOut(dn_ov, 0);
     defer _ = mlx.mlx_array_free(down_grouped);
 
-    // 4. Unsort, score-weight, and reduce [M, H] -> [B, 1, H]
     const out = (try groupedExpertReduce(s, down_grouped, inverse, scores_3d)) orelse return null;
     if (!grouped_engaged_logged) {
         grouped_engaged_logged = true;
-        log.info("[moe] expert-grouped kernel engaged: B={d} E={d} topk={d} hidden={d} inter={d} gu={d}b/g{d} dn={d}b/g{d}\n", .{ B, E, topk, H, I, gu_bits, gu_gs, dn_bits, dn_gs });
+        log.info("[moe] expert-grouped kernel engaged: rows={d} E={d} topk={d} hidden={d} inter={d} gu={d}b/g{d} dn={d}b/g{d}\n", .{ B, E, topk, H, I, gu_bits, gu_gs, dn_bits, dn_gs });
     }
     return out;
 }
 
-// ── tests ──
-
-const Bank = struct {
+pub const Bank = struct {
     w: mlx.mlx_array,
     sc: mlx.mlx_array,
     bi: mlx.mlx_array,
 
-    fn deinit(self: Bank) void {
+    pub fn deinit(self: Bank) void {
         _ = mlx.mlx_array_free(self.w);
         _ = mlx.mlx_array_free(self.sc);
         _ = mlx.mlx_array_free(self.bi);
     }
 };
 
-fn randBank(rnd: std.Random, e: c_int, n: c_int, k: c_int, bits: u32, gs: u32, s: mlx.mlx_stream) !Bank {
+pub fn randBank(rnd: std.Random, e: c_int, n: c_int, k: c_int, bits: u32, gs: u32, s: mlx.mlx_stream) !Bank {
     const words: c_int = @intCast(@divExact(@as(u32, @intCast(k)) * bits, 32));
     const groups: c_int = @divExact(k, @as(c_int, @intCast(gs)));
     var key = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(key);
     try mlx.check(mlx.mlx_random_key(&key, rnd.int(u64)));
     var w = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(w);
     try mlx.check(mlx.mlx_random_bits(&w, &[_]c_int{ e, n, words }, 3, 4, key, s));
     const mid: f32 = @as(f32, @floatFromInt((@as(u32, 1) << @intCast(bits)) - 1)) * 0.5;
     const sc = try testRandUniformBf16(rnd, &[_]c_int{ e, n, groups }, 0.001, 0.004, s);
+    errdefer _ = mlx.mlx_array_free(sc);
     const bi = try testRandUniformBf16(rnd, &[_]c_int{ e, n, groups }, -0.003 * mid - 0.02, -0.001 * mid + 0.01, s);
     return .{ .w = w, .sc = sc, .bi = bi };
 }
 
-fn verifyParityCase(s: mlx.mlx_stream, rnd: std.Random, g: Bank, u: Bank, d: Bank, b: c_int, bits: u32, gs: u32, pattern: enum { shared, disjoint, random }) !void {
-    const e_cnt: u32 = 256;
-    const topk: c_int = 8;
-    const h: c_int = 2048;
-    const x = try testRandUniformBf16(rnd, &[_]c_int{ b, h }, -1.0, 1.0, s);
-    defer _ = mlx.mlx_array_free(x);
-    const scores = try testRandUniformBf16(rnd, &[_]c_int{ b, topk }, 0.05, 0.3, s);
-    defer _ = mlx.mlx_array_free(scores);
+fn hostCode(words: []const u32, row_words: usize, row: usize, j: usize, bits: u32) f32 {
+    const per_word: usize = 32 / bits;
+    const word = words[row * row_words + j / per_word];
+    const shift: u5 = @intCast((j % per_word) * bits);
+    return @floatFromInt((word >> shift) & ((@as(u32, 1) << @intCast(bits)) - 1));
+}
 
-    const m: usize = @intCast(b * topk);
-    const host_inds = try testing.allocator.alloc(u32, m);
-    defer testing.allocator.free(host_inds);
-    for (0..@intCast(b)) |row| {
-        for (0..@intCast(topk)) |k| {
-            host_inds[row * @as(usize, @intCast(topk)) + k] = switch (pattern) {
+fn hostProject(words: []const u32, scales: []const f32, biases: []const f32, e: usize, n_rows: usize, k: usize, bits: u32, gs: usize, x: []const f32, out: []f32) void {
+    const row_words = k * bits / 32;
+    const groups = k / gs;
+    for (0..n_rows) |r| {
+        const row = e * n_rows + r;
+        var acc: f64 = 0;
+        for (0..k) |j| {
+            const grp = row * groups + j / gs;
+            acc += @as(f64, hostCode(words, row_words, row, j, bits) * scales[grp] + biases[grp]) * x[j];
+        }
+        out[r] = @floatCast(acc);
+    }
+}
+
+pub fn hostRoutedMoe(a: std.mem.Allocator, s: mlx.mlx_stream, x: []const f32, inds: []const u32, scores: []const f32, g: Bank, u: Bank, d: Bank, bits: u32, gs: u32, rows: usize, hidden: usize, inter: usize) ![]f32 {
+    if (bits != 4 and bits != 8) return error.OracleBits;
+    const topk: usize = 8;
+    inline for (.{ g.w, u.w, d.w }) |w| try mlx.check(mlx.mlx_array_eval(w));
+    const gw = mlx.mlx_array_data_uint32(g.w).?[0..mlx.mlx_array_size(g.w)];
+    const uw = mlx.mlx_array_data_uint32(u.w).?[0..mlx.mlx_array_size(u.w)];
+    const dw = mlx.mlx_array_data_uint32(d.w).?[0..mlx.mlx_array_size(d.w)];
+    const gsc = try parity.qwen4ReadF32(a, g.sc, s);
+    defer a.free(gsc);
+    const gbi = try parity.qwen4ReadF32(a, g.bi, s);
+    defer a.free(gbi);
+    const usc = try parity.qwen4ReadF32(a, u.sc, s);
+    defer a.free(usc);
+    const ubi = try parity.qwen4ReadF32(a, u.bi, s);
+    defer a.free(ubi);
+    const dsc = try parity.qwen4ReadF32(a, d.sc, s);
+    defer a.free(dsc);
+    const dbi = try parity.qwen4ReadF32(a, d.bi, s);
+    defer a.free(dbi);
+    const out = try a.alloc(f32, rows * hidden);
+    errdefer a.free(out);
+    const gate = try a.alloc(f32, inter);
+    defer a.free(gate);
+    const up = try a.alloc(f32, inter);
+    defer a.free(up);
+    const down = try a.alloc(f32, hidden);
+    defer a.free(down);
+    for (0..rows) |r| {
+        const xr = x[r * hidden ..][0..hidden];
+        const acc = try a.alloc(f64, hidden);
+        defer a.free(acc);
+        @memset(acc, 0);
+        for (0..topk) |k| {
+            const e: usize = inds[r * topk + k];
+            hostProject(gw, gsc, gbi, e, inter, hidden, bits, gs, xr, gate);
+            hostProject(uw, usc, ubi, e, inter, hidden, bits, gs, xr, up);
+            for (gate, up) |*gv, uv| gv.* = gv.* / (1.0 + @exp(-gv.*)) * uv;
+            hostProject(dw, dsc, dbi, e, hidden, inter, bits, gs, gate, down);
+            for (acc, down) |*av, dv| av.* += @as(f64, scores[r * topk + k]) * dv;
+        }
+        for (out[r * hidden ..][0..hidden], acc) |*o, av| o.* = @floatCast(av);
+    }
+    return out;
+}
+
+fn runPattern(rnd: std.Random, inds: []u32, rows: usize, experts: u32, pattern: enum { shared, disjoint, random }) void {
+    for (0..rows) |row| {
+        for (0..8) |k| {
+            inds[row * 8 + k] = switch (pattern) {
                 .shared => @intCast(k * 7),
-                .disjoint => @intCast((row * @as(usize, @intCast(topk)) + k) % e_cnt),
-                .random => rnd.uintLessThan(u32, e_cnt),
+                .disjoint => @intCast((row * 8 + k) % experts),
+                .random => rnd.uintLessThan(u32, experts),
             };
         }
     }
-    const inds = mlx.mlx_array_new_data(host_inds.ptr, &[_]c_int{ b, topk }, 2, .uint32);
-    defer _ = mlx.mlx_array_free(inds);
-
-    const got3 = (try moeGrouped(s, x, inds, scores, g.w, g.sc, g.bi, u.w, u.sc, u.bi, d.w, d.sc, d.bi, bits, gs, .affine, bits, gs, .affine)) orelse return error.GroupedDeclined;
-    defer _ = mlx.mlx_array_free(got3);
-    var got2 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(got2);
-    try mlx.check(mlx.mlx_reshape(&got2, got3, &[_]c_int{ b, h }, 2, s));
-
-    const ref_gu = (try gatherQmvGateUpRows(s, x, g.w, g.sc, g.bi, u.w, u.sc, u.bi, inds, bits, gs, .affine, null)) orelse return error.RowsGuDeclined;
-    defer _ = mlx.mlx_array_free(ref_gu);
-    const ref_dn = (try gatherQmvDownReduceRows(s, ref_gu, d.w, d.sc, d.bi, inds, scores, bits, gs, .affine)) orelse return error.RowsDnDeclined;
-    defer _ = mlx.mlx_array_free(ref_dn);
-
-    const diff = try attn256MaxDiff(got2, ref_dn, s);
-    var ref_abs = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ref_abs);
-    var r_f32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(r_f32);
-    try mlx.check(mlx.mlx_astype(&r_f32, ref_dn, .float32, s));
-    try mlx.check(mlx.mlx_abs(&ref_abs, r_f32, s));
-    var r_max = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(r_max);
-    try mlx.check(mlx.mlx_max(&r_max, ref_abs, false, s));
-    try mlx.check(mlx.mlx_array_eval(r_max));
-    const max_mag = mlx.mlx_array_data_float32(r_max).?[0];
-    if (std.math.isNan(diff) or diff / @max(max_mag, 1.0) >= 0.02) {
-        std.debug.print("PARITY FAIL bits={d} gs={d} b={d} pat={s} diff={d:.4} max_mag={d:.4}\n", .{ bits, gs, b, @tagName(pattern), diff, max_mag });
-    }
-    try testing.expect(max_mag > 1e-3 and !std.math.isNan(diff) and diff / @max(max_mag, 1.0) < 0.02);
 }
 
-test "grouped_qmv: servesQuant and eligible gate affine 2-8b g32/64/128 cleanly" {
-    const qp = struct {
-        mode: QuantMode,
-        bits: u32,
-        group_size: u32,
-    };
-    for ([_]u32{ 2, 3, 4, 5, 6, 8 }) |bits| {
-        const min_rows = minRowsForBits(bits, bits);
-        try testing.expectEqual(if (bits == 8) MIN_ROWS_8BIT else MIN_ROWS, min_rows);
-        for ([_]u32{ 32, 64, 128 }) |gs| {
-            try testing.expect(servesQuant(.affine, bits, gs));
-            const q = qp{ .mode = .affine, .bits = bits, .group_size = gs };
-            try testing.expect(eligible(min_rows, q, q, q, false));
-            try testing.expect(eligible(MAX_SLOTS, q, q, q, false));
-            try testing.expect(!eligible(min_rows - 1, q, q, q, false));
-            try testing.expect(!eligible(MAX_SLOTS + 1, q, q, q, false));
-            try testing.expect(!eligible(min_rows, q, q, q, true));
-        }
-        try testing.expect(!servesQuant(.affine, bits, 16));
+const Parity = struct { s: mlx.mlx_stream, rnd: std.Random, g: Bank, u: Bank, d: Bank, bits: u32, gs: u32, experts: u32 = 256 };
+
+fn verifyCase(p: Parity, rows: usize, pattern: anytype, oracle: bool) !void {
+    const a = testing.allocator;
+    const b: c_int = @intCast(rows);
+    const x = try testRandUniformBf16(p.rnd, &[_]c_int{ b, 2048 }, -1.0, 1.0, p.s);
+    defer _ = mlx.mlx_array_free(x);
+    const scores = try testRandUniformBf16(p.rnd, &[_]c_int{ b, 8 }, 0.05, 0.3, p.s);
+    defer _ = mlx.mlx_array_free(scores);
+    const host_inds = try a.alloc(u32, rows * 8);
+    defer a.free(host_inds);
+    runPattern(p.rnd, host_inds, rows, p.experts, pattern);
+    const inds = mlx.mlx_array_new_data(host_inds.ptr, &[_]c_int{ b, 8 }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(inds);
+
+    const got3 = (try moeGrouped(p.s, x, inds, scores, p.g.w, p.g.sc, p.g.bi, p.u.w, p.u.sc, p.u.bi, p.d.w, p.d.sc, p.d.bi, p.bits, p.gs, .affine, p.bits, p.gs, .affine)) orelse return error.GroupedDeclined;
+    defer _ = mlx.mlx_array_free(got3);
+    const gu = (try gatherQmvGateUpRows(p.s, x, p.g.w, p.g.sc, p.g.bi, p.u.w, p.u.sc, p.u.bi, inds, p.bits, p.gs, .affine, null)) orelse return error.RowsGuDeclined;
+    defer _ = mlx.mlx_array_free(gu);
+    const ref = (try gatherQmvDownReduceRows(p.s, gu, p.d.w, p.d.sc, p.d.bi, inds, scores, p.bits, p.gs, .affine)) orelse return error.RowsDnDeclined;
+    defer _ = mlx.mlx_array_free(ref);
+
+    try testing.expectEqual(@as(usize, rows * 2048), mlx.mlx_array_size(got3));
+    try testing.expectEqual(@as(usize, rows * 2048), mlx.mlx_array_size(ref));
+    const got = try parity.qwen4ReadF32(a, got3, p.s);
+    defer a.free(got);
+    const want = try parity.qwen4ReadF32(a, ref, p.s);
+    defer a.free(want);
+    if (parity.rowsWithin(got, want, rows, 2e-3, 2e-2)) |m| {
+        std.debug.print("PARITY FAIL vs rows bits={d} gs={d} rows={d} pat={s} at row {d} col {d}\n", .{ p.bits, p.gs, rows, @tagName(pattern), m.row, m.col });
+        return error.ParityMismatch;
     }
-    const q4 = qp{ .mode = .affine, .bits = 4, .group_size = 64 };
-    const q8 = qp{ .mode = .affine, .bits = 8, .group_size = 64 };
-    try testing.expect(!eligible(MIN_ROWS, q4, q4, q8, false));
-    try testing.expect(eligible(MIN_ROWS_8BIT, q4, q4, q8, false));
-    try testing.expect(!eligible(MIN_ROWS, q8, q8, q4, false));
-    try testing.expect(eligible(MIN_ROWS_8BIT, q8, q8, q4, false));
-    try testing.expect(!servesQuant(.affine, 7, 64));
-    try testing.expect(!servesQuant(.nvfp4, 4, 16));
+    if (oracle) {
+        const xs = try parity.qwen4ReadF32(a, x, p.s);
+        defer a.free(xs);
+        const sc = try parity.qwen4ReadF32(a, scores, p.s);
+        defer a.free(sc);
+        const truth = try hostRoutedMoe(a, p.s, xs, host_inds, sc, p.g, p.u, p.d, p.bits, p.gs, rows, 2048, 512);
+        defer a.free(truth);
+        for ([_][]const f32{ got, want }, [_][]const u8{ "grouped", "rows" }) |cand, name| {
+            if (parity.rowsWithin(cand, truth, rows, 2e-2, 4e-2)) |m| {
+                std.debug.print("ORACLE FAIL {s} bits={d} gs={d} rows={d} pat={s} at row {d} col {d}\n", .{ name, p.bits, p.gs, rows, @tagName(pattern), m.row, m.col });
+                return error.OracleMismatch;
+            }
+        }
+    }
 }
 
 test "grouped_qmv: eligibleVerify takes single-slot 2..8 rows of a served quant only when armed" {
     const qp = struct { mode: QuantMode, bits: u32, group_size: u32 };
     const q8 = qp{ .mode = .affine, .bits = 8, .group_size = 64 };
+    const q3 = qp{ .mode = .affine, .bits = 3, .group_size = 64 };
     defer setVerifyArmOverride(null);
     setVerifyArmOverride(false);
     try testing.expect(!eligibleVerify(1, 3, q8, q8, q8, false));
     setVerifyArmOverride(true);
     for (2..9) |seq| try testing.expect(eligibleVerify(1, @intCast(seq), q8, q8, q8, false));
+    try testing.expect(eligibleVerify(1, 3, q8, q8, q3, false));
     try testing.expect(!eligibleVerify(1, 1, q8, q8, q8, false));
     try testing.expect(!eligibleVerify(1, 9, q8, q8, q8, false));
     try testing.expect(!eligibleVerify(2, 3, q8, q8, q8, false));
     try testing.expect(!eligibleVerify(1, 3, q8, q8, q8, true));
     try testing.expect(!eligibleVerify(1, 3, qp{ .mode = .nvfp4, .bits = 4, .group_size = 16 }, q8, q8, false));
+    try testing.expect(!eligibleVerify(1, 3, q8, qp{ .mode = .affine, .bits = 8, .group_size = 128 }, q8, false));
+    try testing.expect(!servesQuant(.affine, 7, 64));
 }
 
-test "grouped_qmv: expert-grouped matches gatherQmvRows across affine 2-8b g32/64/128 and B=2..64" {
+test "grouped_qmv: a non-power-of-two expert bank routes by its own size" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    setGroupedOverride(true);
+    defer setGroupedOverride(null);
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x00C8);
+    const rnd = prng.random();
+    const g = try randBank(rnd, 200, 512, 2048, 4, 64, s);
+    defer g.deinit();
+    const u = try randBank(rnd, 200, 512, 2048, 4, 64, s);
+    defer u.deinit();
+    const d = try randBank(rnd, 200, 2048, 512, 4, 64, s);
+    defer d.deinit();
+    const p = Parity{ .s = s, .rnd = rnd, .g = g, .u = u, .d = d, .bits = 4, .gs = 64, .experts = 200 };
+    try verifyCase(p, 3, .disjoint, true);
+    try verifyCase(p, 8, .random, false);
+}
+
+test "grouped_qmv: verify rows match the rows arm and a host oracle across affine widths" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     setGroupedOverride(true);
     defer setGroupedOverride(null);
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x6808ED8);
     const rnd = prng.random();
-
     for ([_]struct { u32, u32 }{ .{ 4, 64 }, .{ 8, 64 }, .{ 3, 64 }, .{ 5, 32 }, .{ 6, 64 }, .{ 2, 128 } }) |bg| {
         const g = try randBank(rnd, 256, 512, 2048, bg[0], bg[1], s);
         defer g.deinit();
@@ -494,15 +526,92 @@ test "grouped_qmv: expert-grouped matches gatherQmvRows across affine 2-8b g32/6
         defer u.deinit();
         const d = try randBank(rnd, 256, 2048, 512, bg[0], bg[1], s);
         defer d.deinit();
-
-        const batches: []const c_int = if (bg[0] == 4 or bg[0] == 8)
-            &.{ 2, 4, 8, 12, 16, 24, 32, 36, 48, 64 }
-        else
-            &.{ 8, 16, 64 };
-        for (batches) |b| {
-            try verifyParityCase(s, rnd, g, u, d, b, bg[0], bg[1], .shared);
-            try verifyParityCase(s, rnd, g, u, d, b, bg[0], bg[1], .disjoint);
-            try verifyParityCase(s, rnd, g, u, d, b, bg[0], bg[1], .random);
+        const p = Parity{ .s = s, .rnd = rnd, .g = g, .u = u, .d = d, .bits = bg[0], .gs = bg[1] };
+        for ([_]usize{ 2, 3, 5, 8 }) |rows| {
+            const oracle = (bg[0] == 8 or bg[0] == 4) and (rows == 3 or rows == 8);
+            try verifyCase(p, rows, .shared, false);
+            try verifyCase(p, rows, .disjoint, false);
+            try verifyCase(p, rows, .random, oracle);
         }
+    }
+}
+
+test "grouped_qmv: a one-element activation offset and a one-word bank offset match aligned copies" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    setGroupedOverride(true);
+    defer setGroupedOverride(null);
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x0FF5E7);
+    const rnd = prng.random();
+    for ([_]u32{ 8, 4 }) |bits| {
+        const g = try randBank(rnd, 256, 512, 2048, bits, 64, s);
+        defer g.deinit();
+        const u = try randBank(rnd, 256, 512, 2048, bits, 64, s);
+        defer u.deinit();
+        const d = try randBank(rnd, 256, 2048, 512, bits, 64, s);
+        defer d.deinit();
+        const rows: c_int = 4;
+        const flat = try testRandUniformBf16(rnd, &[_]c_int{rows * 2048 + 1}, -1.0, 1.0, s);
+        defer _ = mlx.mlx_array_free(flat);
+        var x_off = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_off);
+        {
+            var sl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sl);
+            try mlx.check(mlx.mlx_slice(&sl, flat, &[_]c_int{1}, 1, &[_]c_int{rows * 2048 + 1}, 1, &[_]c_int{1}, 1, s));
+            try mlx.check(mlx.mlx_reshape(&x_off, sl, &[_]c_int{ rows, 2048 }, 2, s));
+        }
+        var x_copy = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_copy);
+        try mlx.check(mlx.mlx_copy(&x_copy, x_off, s));
+
+        const words: c_int = @intCast(@divExact(@as(u32, 2048) * bits, 32));
+        var big = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(big);
+        try mlx.check(mlx.mlx_reshape(&big, g.w, &[_]c_int{-1}, 1, s));
+        var padded = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(padded);
+        {
+            const one = mlx.mlx_array_new_int(0);
+            defer _ = mlx.mlx_array_free(one);
+            var pad_arr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(pad_arr);
+            try mlx.check(mlx.mlx_full(&pad_arr, &[_]c_int{1}, 1, one, .uint32, s));
+            const vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(vec);
+            _ = mlx.mlx_vector_array_append_value(vec, pad_arr);
+            _ = mlx.mlx_vector_array_append_value(vec, big);
+            try mlx.check(mlx.mlx_concatenate_axis(&padded, vec, 0, s));
+        }
+        var w_off = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_off);
+        {
+            var sl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sl);
+            const total: c_int = 256 * 512 * words;
+            try mlx.check(mlx.mlx_slice(&sl, padded, &[_]c_int{1}, 1, &[_]c_int{total + 1}, 1, &[_]c_int{1}, 1, s));
+            try mlx.check(mlx.mlx_reshape(&w_off, sl, &[_]c_int{ 256, 512, words }, 3, s));
+        }
+        var w_copy = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_copy);
+        try mlx.check(mlx.mlx_copy(&w_copy, w_off, s));
+
+        const scores = try testRandUniformBf16(rnd, &[_]c_int{ rows, 8 }, 0.05, 0.3, s);
+        defer _ = mlx.mlx_array_free(scores);
+        var host_inds: [32]u32 = undefined;
+        runPattern(rnd, &host_inds, 4, 256, .random);
+        const inds = mlx.mlx_array_new_data(&host_inds, &[_]c_int{ rows, 8 }, 2, .uint32);
+        defer _ = mlx.mlx_array_free(inds);
+
+        const off = (try moeGrouped(s, x_off, inds, scores, w_off, g.sc, g.bi, u.w, u.sc, u.bi, d.w, d.sc, d.bi, bits, 64, .affine, bits, 64, .affine)) orelse return error.GroupedDeclined;
+        defer _ = mlx.mlx_array_free(off);
+        const aligned = (try moeGrouped(s, x_copy, inds, scores, w_copy, g.sc, g.bi, u.w, u.sc, u.bi, d.w, d.sc, d.bi, bits, 64, .affine, bits, 64, .affine)) orelse return error.GroupedDeclined;
+        defer _ = mlx.mlx_array_free(aligned);
+        const got = try parity.qwen4ReadF32(a, off, s);
+        defer a.free(got);
+        const want = try parity.qwen4ReadF32(a, aligned, s);
+        defer a.free(want);
+        try testing.expectEqual(@as(?parity.RowMismatch, null), parity.rowsWithin(got, want, 4, 0, 0));
     }
 }

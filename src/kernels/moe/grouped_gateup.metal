@@ -31,9 +31,7 @@ typedef vec<T, 2> T2;
       uint4 hx1[C]; \
       float hxs[C]; \
       for (uint t = 0u; t < C; ++t) { \
-        const device uint4* xp4 = (const device uint4*)(x + size_t(r[t]) * size_t(K) + size_t(off)); \
-        hx0[t] = xp4[0]; \
-        hx1[t] = xp4[1]; \
+        mlxserve_load_x16((const device ushort*)(x + size_t(r[t]) * size_t(K) + size_t(off)), hx0[t], hx1[t]); \
         const T2 q0 = as_type<T2>(hx0[t].x), q1 = as_type<T2>(hx0[t].y), q2 = as_type<T2>(hx0[t].z), q3 = as_type<T2>(hx0[t].w); \
         const T2 q4 = as_type<T2>(hx1[t].x), q5 = as_type<T2>(hx1[t].y), q6 = as_type<T2>(hx1[t].z), q7 = as_type<T2>(hx1[t].w); \
         hxs[t] = ((float(q0.x) + float(q0.y)) + (float(q1.x) + float(q1.y))) + \

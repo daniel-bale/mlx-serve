@@ -1,5 +1,5 @@
 //! Kernel contract registrations and drift guards for expert-grouped affine MoE decode
-//! (`grouped_route`, `grouped_gateup`, `grouped_down`) and `shared_gate_add`.
+//! (`grouped_route`, `grouped_gateup`, `grouped_down`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -10,7 +10,6 @@ const host = @import("../../testing/kernel_contract/host.zig");
 const fa = @import("../mlp/fused_activations.zig");
 const gq = @import("grouped_qmv.zig");
 const moe_affine4 = @import("moe_affine4.zig");
-const sga = @import("shared_gate_add.zig");
 
 const spec = kc.spec;
 const metal = kc.metal;
@@ -40,17 +39,6 @@ const down_in = [_][*:0]const u8{ "x", "w_q", "scales", "biases", "tiles", "tile
 const proj_launches = [2]metal.Launch{
     .{ .name = "grouped_gateup", .inputs = &gateup_in, .outputs = &.{"y"}, .source = gq.GROUPED_GATEUP_SOURCE, .header = moe_affine4.DOT16, .tg_bytes = 0, .m1 = 256, .m2 = 256 },
     .{ .name = "grouped_down", .inputs = &down_in, .outputs = &.{"y"}, .source = gq.GROUPED_DOWN_SOURCE, .header = moe_affine4.DOT16, .tg_bytes = 0, .m1 = 256, .m2 = 256 },
-};
-
-const sga_launch = metal.Launch{
-    .name = "msv_shared_gate_add",
-    .inputs = &.{ "ES", "GL", "DN" },
-    .outputs = &.{"OUT"},
-    .source = sga.SOURCE,
-    .contiguous = false,
-    .tg_bytes = 0,
-    .m1 = 256,
-    .m2 = 256,
 };
 
 fn buildRouteTables(a: std.mem.Allocator, inds: []const u32, e_max: usize) !struct { inverse: []u32, sorted_rows: []u32, tiles: []u32, tile_count: u32 } {
@@ -555,125 +543,6 @@ fn projDepth(shape: Shape) usize {
     return shape.k + (shape.k / 32) * 4 + 8;
 }
 
-// ── msv_shared_gate_add ──
-
-const SharedGateAdd = struct {
-    rig: metal.Rig,
-    launch: *const metal.Launch = &sga_launch,
-    dt: mlx.mlx_dtype = .bfloat16,
-    shape: Shape = undefined,
-    es: []f64 = &.{},
-    gl: []f64 = &.{},
-    dn: []f64 = &.{},
-    args: [3]mlx.mlx_array = undefined,
-    msg: [160]u8 = undefined,
-
-    fn init(a: std.mem.Allocator, dt: mlx.mlx_dtype) SharedGateAdd {
-        return .{ .rig = metal.Rig.init(a), .dt = dt };
-    }
-
-    pub fn deinit(self: *SharedGateAdd) void {
-        const a = self.rig.a;
-        self.rig.deinit();
-        a.free(self.es);
-        a.free(self.gl);
-        a.free(self.dn);
-    }
-
-    pub fn geometry(self: *const SharedGateAdd, shape: Shape) ?metal.Geometry {
-        if (shape.rows < 1 or shape.n < 1 or shape.k != 1) return null;
-        const r: c_int = @intCast(shape.rows);
-        const d: c_int = @intCast(shape.n);
-        var g = metal.Geometry{ .grid = .{ 256, r, 1 }, .tg = .{ 256, 1, 1 } };
-        g.out(&.{ r, d }, self.dt);
-        g.dtype("T", self.dt);
-        g.int("D", d);
-        return g;
-    }
-
-    pub fn prepare(self: *SharedGateAdd, shape: Shape, fill: spec.Fill, seed: u64) !bool {
-        if (self.geometry(shape) == null) return false;
-        const a = self.rig.a;
-        self.shape = shape;
-        a.free(self.es);
-        a.free(self.gl);
-        a.free(self.dn);
-        const n = shape.rows * shape.n;
-        self.es = try a.alloc(f64, n);
-        self.gl = try a.alloc(f64, shape.rows);
-        self.dn = try a.alloc(f64, n);
-        var prng = std.Random.DefaultPrng.init(seed);
-        const rng = prng.random();
-        host.uniformInto(rng, self.es, -2.0, 2.0, self.dt);
-        host.uniformInto(rng, self.gl, -3.0, 3.0, self.dt);
-        host.uniformInto(rng, self.dn, -2.0, 2.0, self.dt);
-        if (fill == .nonfinite) {
-            self.es[0] = std.math.nan(f64);
-            self.gl[1] = 1.0;
-            self.dn[shape.n] = std.math.inf(f64);
-            self.es[2 * shape.n] = -std.math.inf(f64);
-            self.gl[3] = std.math.inf(f64);
-            self.gl[4] = -std.math.inf(f64);
-        }
-        self.rig.reset();
-        const r: c_int = @intCast(shape.rows);
-        const d: c_int = @intCast(shape.n);
-        self.args[0] = try self.rig.input(self.dt, &.{ r, d }, self.es);
-        self.args[1] = try self.rig.input(self.dt, &.{r}, self.gl);
-        self.args[2] = try self.rig.input(self.dt, &.{ r, d }, self.dn);
-        return true;
-    }
-
-    pub fn run(self: *SharedGateAdd) !void {
-        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
-    }
-
-    pub fn count(self: *const SharedGateAdd) usize {
-        return self.shape.rows * self.shape.n;
-    }
-
-    pub fn reference(self: *const SharedGateAdd, want: []f64, mag: []f64) !void {
-        const d = self.shape.n;
-        for (0..self.shape.rows) |r| {
-            const sig = host.mlxSig(self.dt, host.Val.exact(self.gl[r]));
-            for (0..d) |c| {
-                const i = r * d + c;
-                const prod = host.round(self.dt, .{ .v = sig.v * self.dn[i], .e = @abs(self.dn[i]) * sig.e });
-                want[i] = host.rt(self.dt, self.es[i] + prod.v);
-                mag[i] = prod.e + UT * (@abs(self.es[i] + prod.v) + prod.e);
-            }
-        }
-    }
-
-    pub fn check(self: *SharedGateAdd, at: spec.Gate) !?[]const u8 {
-        const a = self.rig.a;
-        const n = self.count();
-        const want = try a.alloc(f64, n);
-        defer a.free(want);
-        const allow = try a.alloc(f64, n);
-        defer a.free(allow);
-        const got = try a.alloc(f64, n);
-        defer a.free(got);
-        try self.reference(want, allow);
-        const out = self.rig.outputBytes();
-        const el = host.elemOf(self.dt);
-        for (got, 0..) |*g, i| g.* = spec.read(el, out, i);
-        return host.within(&self.msg, at, got, want, allow);
-    }
-
-    pub fn replaced(self: *SharedGateAdd) ![]const u8 {
-        const s = self.rig.stream();
-        var g = ops.Graph.init(self.rig.a, s);
-        defer g.deinit();
-        const gl = try g.reshape(self.args[1], &.{ @intCast(self.shape.rows), 1 });
-        var sig = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_sigmoid(&sig, gl, s));
-        const sig_a = try g.adopt(sig);
-        const res = try g.add(self.args[0], try g.mul(sig_a, self.args[2]));
-        return self.rig.bytesOf(&.{res});
-    }
-};
-
 fn noneDepth(_: Shape) usize {
     return 0;
 }
@@ -705,12 +574,6 @@ pub fn register(set: *kc.Set) !void {
             .served = dn_served,
         }, null);
     }
-
-    const sga_chain = "expert_sum + sigmoid(gate_logit) * down";
-    const sga_served: []const Shape = &.{ .{ .rows = 12, .n = 2048, .k = 1 }, .{ .rows = 5, .n = 13, .k = 1 }, .{ .rows = 64, .n = 2049, .k = 1 } };
-    try set.add(SharedGateAdd, SharedGateAdd.init(a, .bfloat16), .{ .name = "shared_gate_add bf16", .accum = .none, .depth = noneDepth, .out = .bf16, .replaces = sga_chain, .served = sga_served }, null);
-    try set.add(SharedGateAdd, SharedGateAdd.init(a, .float16), .{ .name = "shared_gate_add f16", .accum = .none, .depth = noneDepth, .out = .f16, .replaces = sga_chain, .served = &.{.{ .rows = 8, .n = 2048, .k = 1 }} }, null);
-    try set.add(SharedGateAdd, SharedGateAdd.init(a, .float32), .{ .name = "shared_gate_add f32", .accum = .none, .depth = noneDepth, .out = .f32, .replaces = sga_chain, .served = &.{.{ .rows = 8, .n = 13, .k = 1 }} }, null);
 }
 
 // ── tests ──
@@ -802,7 +665,7 @@ fn checkChainedDrift(a: std.mem.Allocator, b: usize, bits: u32, gs: usize, seed:
     try std.testing.expectEqualSlices(u8, try rk.rig.bytesOf(&.{wrap}), ours);
 }
 
-test "kernel contract moe: grouped affine and shared_gate_add launches match wrappers and pass gates 1-4" {
+test "kernel contract moe: grouped affine launches match wrappers and pass gates 1-4" {
     if (!builtin.os.tag.isDarwin() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
     gq.setGroupedOverride(true);
@@ -819,18 +682,7 @@ test "kernel contract moe: grouped affine and shared_gate_add launches match wra
     try std.testing.expectEqual(set.kernels.items.len, t.passed);
     try std.testing.expectEqual(@as(usize, 0), t.problems());
 
-    // 2. Drift guard: shared_gate_add launch bytes equal moeSharedGateAdd.
-    var sga_k = SharedGateAdd.init(a, .bfloat16);
-    defer sga_k.deinit();
-    try std.testing.expect(try sga_k.prepare(.{ .rows = 12, .n = 2048, .k = 1 }, .random, 17));
-    try sga_k.run();
-    const sga_ours = try a.dupe(u8, sga_k.rig.outputBytes());
-    defer a.free(sga_ours);
-    const sga_wrap = (try sga.moeSharedGateAdd(sga_k.args[0], sga_k.args[1], sga_k.args[2], sga_k.rig.stream())).?;
-    defer _ = mlx.mlx_array_free(sga_wrap);
-    try std.testing.expectEqualSlices(u8, try sga_k.rig.bytesOf(&.{sga_wrap}), sga_ours);
-
-    // 3. Drift guard: chained grouped_route -> grouped_gateup -> grouped_down -> groupedExpertReduce equals moeGrouped at 4-bit, 8-bit, and B=64.
+    // 2. Drift guard: chained grouped_route -> grouped_gateup -> grouped_down -> groupedExpertReduce equals moeGrouped at 4-bit, 8-bit, and B=64.
     try checkChainedDrift(a, 8, 4, 64, 29);
     try checkChainedDrift(a, 8, 8, 64, 31);
     try checkChainedDrift(a, 64, 4, 64, 41);
