@@ -114,7 +114,6 @@ pub const PluginStub = struct { shell: abi_plugin.Shell, caps: abi_plugin.Caps, 
 /// What the host reads about a loaded MLX model.
 pub const Facts = struct {
     has_mtp: bool = false,
-    /// The loaded DFlash draft is a dual-anchor (DMTP) draft: it needs the model's MTP head beside it.
     dmtp: bool = false,
     has_transformer: bool = false,
     /// The model keeps per-request decode state outside the KV cache (no prompt logprobs, no prefix reuse).

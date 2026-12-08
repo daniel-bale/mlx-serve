@@ -214,15 +214,17 @@ pub fn logSpecStats(self: *const Generator) void {
 fn logDmtp(self: *const Generator) void {
     const st = &self.dmtp_stats;
     log.info(
-        "  [spec-stats] mode=dmtp suffix=argmax rounds={d} t1={d}/{d} suffix_proposed={d} suffix_reached={d} suffix_accepted={d} committed={d} head_ms={d:.1} draft_ms={d:.1}\n",
+        "  [spec-stats] mode=dmtp suffix=argmax rounds={d} standalone={d} t1_raw={d} t1_emitted={d} suffix_proposed={d} suffix_reached_raw={d} suffix_accepted_raw={d} suffix_emitted={d} emitted={d} head_ms={d:.1} draft_ms={d:.1}\n",
         .{
             st.rounds,
-            st.t1_accepted,
-            st.rounds,
+            st.standalone,
+            st.t1_raw,
+            st.t1_emitted,
             st.suffix_proposed,
-            st.suffix_reached,
-            st.suffix_accepted,
-            st.committed,
+            st.suffix_reached_raw,
+            st.suffix_accepted_raw,
+            st.suffix_emitted,
+            st.emitted,
             @as(f64, @floatFromInt(st.head_ns)) / 1e6,
             @as(f64, @floatFromInt(st.draft_ns)) / 1e6,
         },

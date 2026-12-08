@@ -152,7 +152,7 @@ pub fn checkDflashRuntimeGate(self: *Generator) void {
     )) return;
     // The table's own measure outranks the calibrated bar: a round emitting
     // tokens cheaper than the plain step it would yield to stays on.
-    if (self.xfm.round_cost.roundBeatsSerial(self.dflash_block_size -| 1, self.mtpKvLen()) == true) return;
+    if (!self.dmtp_round and self.xfm.round_cost.roundBeatsSerial(self.dflash_block_size -| 1, self.mtpKvLen()) == true) return;
     const avg = @as(f32, @floatFromInt(self.dflash_accepted_tokens)) /
         @as(f32, @floatFromInt(self.dflash_attempted));
     log.info(

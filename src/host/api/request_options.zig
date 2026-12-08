@@ -250,7 +250,6 @@ pub fn requestEnableDrafter(explicit: ?std.json.Value, gemma_loaded: bool, dflas
     return !archBlocksAssistantSidecar(has_hybrid_layers, dflash_loaded);
 }
 
-/// A dual-anchor DFlash draft drafts with the MTP head too: its request keeps the head handle while the drafter is the selected mode.
 pub fn retainsHead(lm: *const LoadedModel, drafter_mode: bool, enable_mtp: bool) bool {
     return headKept(mlx_engine.facts(lm).dmtp, lm.mtp != null, drafter_mode, enable_mtp);
 }

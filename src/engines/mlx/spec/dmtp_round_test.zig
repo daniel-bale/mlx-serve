@@ -16,6 +16,7 @@ const Tokenizer = @import("../../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 const Transformer = @import("../transformer.zig").Transformer;
 const DrafterStepResult = @import("drafter.zig").DrafterStepResult;
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
+const ThinkBound = @import("../../../sdk/request/forced.zig").ThinkBound;
 const spec_sampling = @import("../sampling/spec_sampling.zig");
 
 const testing = std.testing;
@@ -255,7 +256,7 @@ const ANCHOR: u32 = 9;
 const DRAWS: usize = 600;
 const BUCKETS: usize = 8;
 
-const Target = struct { buckets: [BUCKETS]f64, top: i32 };
+const Target = struct { buckets: [BUCKETS]f64, top: i32, top_not_anchor: i32 };
 
 fn targetBuckets(rig: *Rig, sampling: SamplingParams) !Target {
     const a = testing.allocator;
@@ -271,11 +272,13 @@ fn targetBuckets(rig: *Rig, sampling: SamplingParams) !Target {
     const data = mlx.mlx_array_data_float32(flat).?[0..Fx.VOCAB];
     var out: [BUCKETS]f64 = @splat(0);
     var top: usize = 0;
+    var other: usize = if (ANCHOR == 0) 1 else 0;
     for (data, 0..) |p, tok| {
         out[tok % BUCKETS] += p;
         if (p > data[top]) top = tok;
+        if (tok != ANCHOR and p > data[other]) other = tok;
     }
-    return .{ .buckets = out, .top = @intCast(top) };
+    return .{ .buckets = out, .top = @intCast(top), .top_not_anchor = @intCast(other) };
 }
 
 fn draftedBuckets(rig: *Rig, sampling: SamplingParams, first: i32) !struct { buckets: [BUCKETS]u32, accepted: u32 } {
@@ -346,6 +349,113 @@ test "dmtp round: a sampled stream ends at its token budget with the head histor
     }
     try testing.expectEqual(@as(usize, STREAM), emitted);
     try testing.expectEqual(rounds - 1, g.dmtp_stats.rounds);
-    try testing.expectEqual(@as(u64, STREAM - 1), g.dmtp_stats.committed);
+    try testing.expectEqual(@as(u64, 1), g.dmtp_stats.standalone);
+    try testing.expectEqual(@as(u64, STREAM), g.dmtp_stats.emitted);
     try testing.expectEqual(g.dmtp_stats.rounds * 6, g.dmtp_stats.suffix_proposed);
+}
+
+test "dmtp round: an accepted draft that closes the thought ends the round there and stays pending, as native MTP does" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.open();
+    defer rig.close();
+    const think: SamplingParams = .{ .temperature = 0.8, .top_p = 0.95 };
+    const closer: u32 = @intCast((try targetBuckets(&rig, think)).top_not_anchor);
+    var closed: u32 = 0;
+    for (0..DRAWS) |i| {
+        var tb = ThinkBound{ .budget = 1000, .opener_id = null, .closer_id = closer, .forced = &.{closer}, .in_think = true };
+        var g = try rig.genSampled(&prompt, 8, true, .{ .temperature = 0, .thinking_temperature = 0.8, .top_p = 0.95, .think_bound = &tb, .seed = 1000 + i });
+        defer g.deinit(a);
+        g.next_token_id = ANCHOR;
+        const p = try dmtp_round.propose(&g, a, ANCHOR, g.ctx.cache.step, null);
+        defer _ = mlx.mlx_array_free(p.draft_ids);
+        try ops.eval(p.draft_ids);
+        var crafted: [8]i32 = undefined;
+        const width: usize = @intCast(mlx.getShape(p.draft_ids)[1]);
+        @memcpy(crafted[0..width], mlx.mlx_array_data_int32(p.draft_ids).?[0..width]);
+        crafted[0] = @intCast(closer);
+        const draft_ids = mlx.mlx_array_new_data(&crafted, &[_]c_int{ 1, @intCast(width) }, 2, .int32);
+        defer _ = mlx.mlx_array_free(draft_ids);
+        const res = try verifyOn(&g, draft_ids, p.off0, true);
+        defer a.free(res.tokens);
+        if (g.dmtp_stats.t1_raw == 0) continue;
+        closed += 1;
+        try testing.expectEqual(@as(u32, 0), res.accepted_tokens);
+        try testing.expectEqual(@as(usize, 1), res.tokens.len);
+        try testing.expectEqual(closer, g.next_token_id);
+        try testing.expectEqual(@as(u64, 1), g.dmtp_stats.emitted);
+    }
+    try testing.expect(closed > 0 and closed < DRAWS);
+}
+
+test "dmtp round: counters follow the published tokens when a stop token or the budget cuts a fully accepted round" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.open();
+    defer rig.close();
+    var want: [STREAM]u32 = undefined;
+    try rig.serial(&want);
+    if (want[1] == want[2]) return error.SkipZigTest;
+    const slots = rig.dm.dmtp.?.config.scored_slots;
+    for ([_]struct { max: u32, stop: bool }{ .{ .max = STREAM, .stop = true }, .{ .max = 2, .stop = false } }) |c| {
+        var g = try rig.gen(&prompt, c.max, true);
+        defer g.deinit(a);
+        const eos = [_]u32{want[2]};
+        if (c.stop) g.eos_token_ids = &eos;
+        const p = try dmtp_round.propose(&g, a, g.next_token_id, g.ctx.cache.step, null);
+        defer _ = mlx.mlx_array_free(p.draft_ids);
+        var crafted: [8]i32 = undefined;
+        for (crafted[0 .. slots + 1], 1..) |*d, i| d.* = @intCast(want[i]);
+        const draft_ids = mlx.mlx_array_new_data(&crafted, &[_]c_int{ 1, @intCast(slots + 1) }, 2, .int32);
+        defer _ = mlx.mlx_array_free(draft_ids);
+        const res = try verifyOn(&g, draft_ids, p.off0, false);
+        defer a.free(res.tokens);
+        const st = g.dmtp_stats;
+        try testing.expectEqual(@as(u64, 1), st.rounds);
+        try testing.expectEqual(@as(u64, 1), st.t1_raw);
+        try testing.expectEqual(@as(u64, slots), st.suffix_accepted_raw);
+        try testing.expectEqual(@as(u64, 2), st.emitted);
+        try testing.expectEqual(@as(u64, 1), st.t1_emitted);
+        try testing.expectEqual(@as(u64, 0), st.suffix_emitted);
+    }
+}
+
+test "dmtp round: a forced boundary leaves the draft off for the rest of the request" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.open();
+    defer rig.close();
+    var g = try rig.gen(&prompt, STREAM, true);
+    defer g.deinit(a);
+    const res = (try g.nextDflash(a)).?;
+    a.free(res.tokens);
+    const forced = try g.commitForcedTokens(a, &.{ 11, 12 });
+    defer a.free(forced.emitted);
+    try testing.expect(forced.dflash_synced);
+    try testing.expect(!try g.specResumesAfterForced(a, forced));
+}
+
+test "dmtp round: the yield gate reads the request's own acceptance, never another arm's cost cells" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.open();
+    defer rig.close();
+    for ([_]bool{ false, true }) |cells| {
+        rig.xfm.round_cost = .{};
+        var g = try rig.gen(&prompt, STREAM, true);
+        defer g.deinit(a);
+        if (cells) for (0..4) |_| {
+            _ = rig.xfm.round_cost.observe(g.dflash_block_size - 1, g.mtpKvLen(), 1.0, 6.0, true, false);
+            _ = rig.xfm.round_cost.observe(0, g.mtpKvLen(), 10.0, 1.0, true, false);
+        };
+        g.dflash_attempted = 8;
+        g.dflash_accepted_tokens = 0;
+        g.dflash_min_accepted_per_round = 2.0;
+        g.checkDflashRuntimeGate();
+        try testing.expect(g.spec_disabled_runtime);
+    }
 }

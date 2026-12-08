@@ -21,7 +21,6 @@ pub const Round = struct {
 };
 
 pub const Proposal = struct {
-    /// `[1, 1 + scored slots]` int32: T1 from the head, then the draft's suffix.
     draft_ids: mlx.mlx_array,
     off0: usize,
 };

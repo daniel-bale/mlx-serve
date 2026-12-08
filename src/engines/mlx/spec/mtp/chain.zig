@@ -203,7 +203,6 @@ pub const MtpPreDraft = struct {
     lookup: bool = false,
     /// Set when step 0 consumed a padded history append: every draft step sits past its dead rows.
     place: ?HeadPlace = null,
-    /// Keep the last built step's lm_head input in `head_x` (a DMTP round conditions its draft on it).
     keep_head_x: bool = false,
     head_x: ?mlx.mlx_array = null,
 

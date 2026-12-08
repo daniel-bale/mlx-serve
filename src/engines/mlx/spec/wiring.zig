@@ -80,8 +80,6 @@ pub fn specInitWiring(
 
 pub const DmtpState = enum { engaged, no_draft, request_drafter_off, no_spec, request_mtp_off, no_head, keyed };
 
-/// A DMTP draft rides the model's MTP head: without the head, with `enable_mtp:false` or on a keyed sampler the request takes whatever
-/// the head alone does, and a request that opted out of the drafter never reaches it.
 pub fn dmtpState(has_dmtp: bool, drafter_on: bool, enable_mtp: bool, has_mtp: bool, spec_ok: bool, keyed: bool) DmtpState {
     if (!has_dmtp) return .no_draft;
     if (!drafter_on) return .request_drafter_off;

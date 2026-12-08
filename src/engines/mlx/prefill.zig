@@ -270,7 +270,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         slot.enable_mtp,
         slot.mtp != null,
         !owns_module_state or module_spec_rollback,
-        sampling.temperature > 0.01 and generate_mod.Generator.requestKeyed(&slot.model.transformer.?.config, sampling),
+        generate_mod.Generator.keyedSampling(&slot.model.transformer.?.config, sampling),
     );
     const wiring = dmtpWiring(spec_wiring, dmtp_state);
     if (dmtp_state != .no_draft) log.info("[dmtp] state={s}\n", .{@tagName(dmtp_state)});

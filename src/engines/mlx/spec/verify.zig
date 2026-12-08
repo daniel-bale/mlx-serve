@@ -81,7 +81,6 @@ pub fn capAcceptedForTokenBudget(accepted: u32, completion: u32, max_tokens: u32
     return @min(accepted, remaining - 1);
 }
 
-/// The accepted prefix cut after the first stop token among it: nothing past a stop is committed.
 pub fn capAcceptedAtStop(drafts: []const u32, accepted: u32, eos: []const u32) u32 {
     for (drafts[0..accepted], 0..) |d, i| if (isEosId(d, eos)) return @intCast(i + 1);
     return accepted;

@@ -84,6 +84,24 @@ pub fn requestKeyed(config: *const model_mod.ModelConfig, sampling: SamplingPara
     return (config.rowExactDecode() or (env.on(.MLX_SERVE_KEYED_SAMPLING) and !sampling.shapesLogits())) and mlx.metalKernelsAvailable(); // the keyed sampler is a Metal kernel
 }
 
+pub fn drawsKeyed(sampling: SamplingParams) bool {
+    const think_sampled = sampling.think_bound != null and (sampling.thinking_temperature orelse 0) >= 0.01;
+    return sampling.temperature >= 0.01 or think_sampled;
+}
+
+pub fn keyedSampling(config: *const model_mod.ModelConfig, sampling: SamplingParams) bool {
+    return requestKeyed(config, sampling) and drawsKeyed(sampling);
+}
+
+test "drawsKeyed: a thought sampled above greedy draws even when the answer is greedy" {
+    var tb = @import("../../../sdk/request/forced.zig").ThinkBound{ .budget = 8, .opener_id = 1, .closer_id = 2, .forced = &.{2}, .in_think = true };
+    try std.testing.expect(!drawsKeyed(.{ .temperature = 0 }));
+    try std.testing.expect(!drawsKeyed(.{ .temperature = 0, .thinking_temperature = 0.8 }));
+    try std.testing.expect(drawsKeyed(.{ .temperature = 0, .thinking_temperature = 0.8, .think_bound = &tb }));
+    try std.testing.expect(drawsKeyed(.{ .temperature = 0.01 }));
+    try std.testing.expect(drawsKeyed(.{ .temperature = 0.8 }));
+}
+
 pub fn initWithOptions(
     io: std.Io,
     allocator: std.mem.Allocator,
