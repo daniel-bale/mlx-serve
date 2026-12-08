@@ -24,7 +24,7 @@ var dflash_copy_logged = false;
 /// of its graph is built (27B tree rounds: 52.8 -> 50.3 ms).
 pub const VERIFY_PIPELINE_LAYERS: u32 = 4;
 /// Rows of a draft-tree verify: the pending token and up to 15 nodes.
-pub const DFLASH_TREE_W = 16;
+pub const DFLASH_TREE_W = joint_tree.MAX_ROWS;
 /// Context tokens that must back a copied continuation (TensorFold's
 /// "confident" bar: shorter backing lost more rounds than it won at 4k-16k).
 pub const DFLASH_COPY_MATCH = 24;
@@ -47,19 +47,26 @@ fn neuralRows(t1: u32, tree: *const dflash_mod.DraftTree) joint_tree.Rows {
     return rows;
 }
 
-pub const Built = struct { rows: joint_tree.Rows, joint_start: usize, displaced: bool };
+pub const Built = struct { rows: joint_tree.Rows, joint_start: ?usize, displaced: bool };
 
 pub fn buildRows(allocator: std.mem.Allocator, lat: *const dflash_mod.Lattice, t1: u32, max_nodes: usize, temperature: f32, noise: ?[]const f32, joint: []const u32) !Built {
-    const joint_on = joint.len > 0 and max_nodes > 1;
-    var tree = try dflash_mod.bestFirstTree(allocator, lat, .{ .max_nodes = if (joint_on) max_nodes - 1 else max_nodes, .temperature = temperature, .noise = noise });
-    defer tree.deinit(allocator);
-    var rows = neuralRows(t1, &tree);
-    const start = rows.len;
-    if (!joint_on) return .{ .rows = rows, .joint_start = joint_tree.MAX_ROWS, .displaced = false };
-    if (joint_tree.appendDivergence(&rows, joint)) return .{ .rows = rows, .joint_start = start, .displaced = tree.tokens.len == max_nodes - 1 };
     var full = try dflash_mod.bestFirstTree(allocator, lat, .{ .max_nodes = max_nodes, .temperature = temperature, .noise = noise });
     defer full.deinit(allocator);
-    return .{ .rows = neuralRows(t1, &full), .joint_start = joint_tree.MAX_ROWS, .displaced = false };
+    var rows = neuralRows(t1, &full);
+    const baseline = joint_tree.unshared(&rows, joint).tail.len;
+    if (baseline == 0) return .{ .rows = rows, .joint_start = null, .displaced = false };
+    if (full.tokens.len < max_nodes) {
+        const start = rows.len;
+        _ = joint_tree.appendDivergence(&rows, joint);
+        return .{ .rows = rows, .joint_start = start, .displaced = false };
+    }
+    var less = try dflash_mod.bestFirstTree(allocator, lat, .{ .max_nodes = max_nodes - 1, .temperature = temperature, .noise = noise });
+    defer less.deinit(allocator);
+    var short = neuralRows(t1, &less);
+    if (joint_tree.unshared(&short, joint).tail.len != baseline) return .{ .rows = rows, .joint_start = null, .displaced = false };
+    const start = short.len;
+    _ = joint_tree.appendDivergence(&short, joint);
+    return .{ .rows = short, .joint_start = start, .displaced = true };
 }
 
 /// `[m, k]` Gumbel noise each lattice position's candidates get from the
@@ -113,7 +120,7 @@ pub fn dflashTreeRound(
 
     var rows: joint_tree.Rows = .{};
     _ = rows.push(-1, t1);
-    var joint_start: usize = MAX_W;
+    var joint_start: ?usize = null;
     var joint_displaced = false;
     if (copy.len == 0) {
         var lat = try dflash_mod.lattice(allocator, &model.selector.?, model.config.selector_top_k, blk_hidden.?, draft_logits.?, t1, s);
@@ -190,10 +197,10 @@ pub fn dflashTreeRound(
     accepted = capAcceptedForTokenBudget(accepted, self.completion_tokens, self.max_tokens);
     const next_pending: u32 = @intCast(ids[path_rows[accepted]]);
     if (serial) self.sampling.draw = self.generated_ids.items.len + accepted + 2;
-    if (joint_start < w) {
+    if (joint_start) |first| {
         var kept_tail: u32 = 0;
         for (path_rows[1 .. accepted + 1]) |r| {
-            if (r >= joint_start) kept_tail += 1;
+            if (r >= first) kept_tail += 1;
         }
         self.dflash_joint_rounds += 1;
         self.dflash_joint_displaced += @intFromBool(joint_displaced);

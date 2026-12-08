@@ -256,7 +256,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     const tree_round = use_selector and !use_markov and (serial or !stochastic) and xfm.specTreeSupported() and self.dflash_pol == null;
     // A continuation the context backs long enough to fill the tree is
     // verified as the round's chain, with no assistant forward.
-    const joint = tree_round and jointCopy();
+    const joint = tree_round and !serial and jointCopy();
     var joint_owned: []u32 = &.{};
     defer if (joint_owned.len > 0) allocator.free(joint_owned);
     if (tree_round and self.dflash_copy_silent > 0 and !joint) {
@@ -280,9 +280,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
             // in-context one, and its landing bands observe.
             if (self.recallArm()) |rd| {
                 if (self.recallAsk(committed, dflashTreeNodes(m))) |copy| {
-                    if (joint) {
-                        if (copy.len > 0 and rd.last_match >= DFLASH_COPY_MATCH) joint_owned = try allocator.dupe(u32, copy);
-                    } else if (copy.len == dflashTreeNodes(m) and rd.last_match >= DFLASH_COPY_MATCH) {
+                    if (copy.len == dflashTreeNodes(m) and rd.last_match >= DFLASH_COPY_MATCH) {
                         tree_copy = copy;
                         from_record = true;
                     }

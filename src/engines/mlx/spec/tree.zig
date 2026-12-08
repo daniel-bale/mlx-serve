@@ -1,5 +1,6 @@
 //! Draft-tree verify inputs (GDN tree table and ancestor paths).
 const mlx = @import("../../../mlx/ffi.zig");
+const joint_tree = @import("joint_tree.zig");
 const transformer_mod = @import("../transformer.zig");
 const gdn_decode = @import("../../../sdk/blocks/gdn/decode.zig");
 const MtpBatchedGraph = @import("mtp/batched_graph.zig").MtpBatchedGraph;
@@ -9,7 +10,7 @@ const AcceptParam = @import("../../../sdk/spec/mtp_acceptance.zig").Param;
 /// The verify forward's inputs for a draft tree of `parents` (row 0 the root,
 /// -1) at `depth`: the GDN tree table and each row's ancestor path.
 pub fn specTreeFor(parents: []const i32, depth: []const i32, max_depth: i32) transformer_mod.SpecTree {
-    const MAX_W = 16;
+    const MAX_W = joint_tree.MAX_ROWS;
     const w = parents.len;
     const maxd: usize = @intCast(max_depth + 1);
     var path: [MAX_W * MAX_W]i32 = @splat(0);
