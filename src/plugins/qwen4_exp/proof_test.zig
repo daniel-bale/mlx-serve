@@ -19,6 +19,7 @@ const nextSsmMemberGen = @import("../../engines/mlx/ssm/group.zig").nextSsmMembe
 const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
 const decode_fused = @import("../../sdk/blocks/gdn/decode_fused.zig");
 const entry_mod = @import("../../engines/mlx/ssm/entry.zig");
+const ssm_group = @import("../../engines/mlx/ssm/group.zig");
 const q4 = @import("plugin.zig");
 const fixture = @import("fixture.zig");
 const Oracle = @import("oracle_test.zig").Oracle;
@@ -831,6 +832,18 @@ test "qwen4_exp plugin: a one-slot batched verify rolled back at partial accepta
         var out: abi.ForwardOut = .{};
         _ = mlx.mlx_array_free(try t.plugin(&b, b.pos, .decode, &.{tok}, &out, false));
     }
+    for (a.ssm, b.ssm) |*ea, *eb| {
+        if (eb.ssm_state.ctx == null) continue;
+        const live_conv = if (ea.group) |g| g.layers[ea.group_layer].conv_state else ea.conv_state;
+        const live_ssm = if (ea.group) |g| g.layers[ea.group_layer].ssm_state else ea.ssm_state;
+        const conv = try ssm_group.ssmMaterializeLive(s, ea, live_conv);
+        defer _ = mlx.mlx_array_free(conv);
+        const state = try ssm_group.ssmMaterializeLive(s, ea, live_ssm);
+        defer _ = mlx.mlx_array_free(state);
+        try testing.expect(try relErr(conv, eb.conv_state) < 2e-2);
+        try testing.expect(try relErr(state, eb.ssm_state) < 2e-2);
+    }
+
     var ao: abi.ForwardOut = .{};
     const got = try t.plugin(&a, a.pos, .decode, &.{70}, &ao, false);
     defer _ = mlx.mlx_array_free(got);
