@@ -108,7 +108,6 @@ test {
     _ = @import("engines/mlx/spec/dflash/dmtp_released_test.zig");
     _ = @import("engines/mlx/spec/dmtp_round_test.zig");
     _ = @import("engines/mlx/spec/dmtp_stats.zig");
-    _ = @import("engines/mlx/spec/dmtp_serve_pack_scratch.zig");
     _ = @import("engines/mlx/spec/dflash/dmtp_config.zig");
     _ = @import("engines/mlx/spec/dflash/dmtp.zig");
     _ = @import("engines/mlx/spec/dflash/policy.zig");

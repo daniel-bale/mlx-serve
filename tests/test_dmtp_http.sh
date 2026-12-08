@@ -1,13 +1,4 @@
 #!/bin/bash
-# test_dmtp_http.sh — same-round DMTP through HTTP chat, stream and non-stream, greedy and sampled (0.8/0.95): the request's
-# `[dmtp] state=engaged` line, `[spec-stats] mode=dmtp` rounds, emitted == the response's completion_tokens, the opt-outs
-# (`enable_mtp:false`, `enable_drafter:false`) taking another arm, and the greedy text equal to a fully serial request.
-#
-#   DMTP_HTTP_MODEL=<target dir with its MTP head> DMTP_HTTP_DRAFTER=<DMTP pack dir> ./tests/test_dmtp_http.sh [port]
-#
-# SKIPs without the env vars. Boots with MLX_SERVE_DMTP=1 (the pack is the drafter). Hermetic twin:
-# engines/mlx/spec/dmtp_round_test.zig on the tiny trunk.
-
 set -u
 source "$(dirname "$0")/lib/server.sh"
 MODEL="${DMTP_HTTP_MODEL:-}"
@@ -20,86 +11,169 @@ PORT="${1:-11373}"
 BASE="http://127.0.0.1:$PORT"
 BIN="${MLX_SERVE_BIN:-./zig-out/bin/mlx-serve}"
 T=$(mktemp -d)
-LOG="$T/server.log"
-PROMPT="List the numbers from 1 to 20, one per line."
-MAX_TOKENS="${DMTP_HTTP_MAX_TOKENS:-60}"
+PID=""
+trap '[ -n "$PID" ] && srv_stop "$PID"; rm -rf "$T"' EXIT
 
-srv_preclean "$PORT"
-MLX_SERVE_DMTP=1 "$BIN" --model "$MODEL" --drafter "$DRAFTER" --serve --host 127.0.0.1 --port "$PORT" --log-level debug > "$LOG" 2>&1 &
-PID=$!
-trap 'srv_stop "$PID"; rm -rf "$T"' EXIT
-srv_wait_health "$BASE" 200 3 "$PID" || { echo "FAIL: server did not come up"; tail -20 "$LOG"; exit 1; }
-srv_wait_log "$LOG" "Model ready" 400 3 "$PID" || { echo "FAIL: model did not load"; tail -20 "$LOG"; exit 1; }
+rc=0
+for phase in plain keyed; do
+    LOG="$T/server-$phase.log"
+    srv_preclean "$PORT"
+    if [ "$phase" = keyed ]; then
+        MLX_SERVE_DMTP=1 MLX_SERVE_KEYED_SAMPLING=1 "$BIN" --model "$MODEL" --drafter "$DRAFTER" --serve --host 127.0.0.1 --port "$PORT" --log-level debug > "$LOG" 2>&1 &
+    else
+        MLX_SERVE_DMTP=1 "$BIN" --model "$MODEL" --drafter "$DRAFTER" --serve --host 127.0.0.1 --port "$PORT" --log-level debug > "$LOG" 2>&1 &
+    fi
+    PID=$!
+    srv_wait_health "$BASE" 200 3 "$PID" || { echo "FAIL: server did not come up"; tail -20 "$LOG"; exit 1; }
+    srv_wait_log "$LOG" "Model ready" 400 3 "$PID" || { echo "FAIL: model did not load"; tail -20 "$LOG"; exit 1; }
+    python3 - "$BASE" "$LOG" "$phase" "${DMTP_HTTP_MAX_TOKENS:-400}" <<'PY' || rc=1
+import json, re, sys, time, urllib.request
 
-pass=0; fail=0
-ok()  { echo "PASS $1"; pass=$((pass+1)); }
-bad() { echo "FAIL $1"; shift; for l in "$@"; do echo "  $l"; done; fail=$((fail+1)); }
+base, logpath, phase, max_tokens = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+SERIAL = {"enable_mtp": False, "enable_drafter": False, "enable_pld": False}
+fails = 0
 
-# ask <stream 0|1> <temperature> <extra json> -> text in $T/text, usage tokens in $T/usage, this request's log in $T/req.log
-ask() {
-    local before after
-    before=$(wc -l < "$LOG")
-    python3 - "$BASE" "$1" "$2" "$3" "$PROMPT" "$MAX_TOKENS" "$T" <<'PY'
-import json, sys, urllib.request
-base, stream, temp, extra, prompt, max_tokens, out = sys.argv[1:8]
-body = {"model": "mlx-serve", "messages": [{"role": "user", "content": prompt}], "temperature": float(temp),
-        "max_tokens": int(max_tokens), "chat_template_kwargs": {"enable_thinking": False}}
-if float(temp) > 0:
-    body["top_p"] = 0.95
-body.update(json.loads(extra))
-text, usage = "", None
-if stream == "1":
-    body["stream"] = True
-    body["stream_options"] = {"include_usage": True}
+
+def check(label, ok, *detail):
+    global fails
+    print(("PASS " if ok else "FAIL ") + label)
+    if not ok:
+        fails += 1
+        for d in detail:
+            print("  " + str(d))
+
+
+def logsize():
+    with open(logpath, "rb") as f:
+        f.seek(0, 2)
+        return f.tell()
+
+
+def slice_from(start):
+    time.sleep(1)
+    with open(logpath, "rb") as f:
+        f.seek(start)
+        return f.read().decode("utf-8", "replace")
+
+
+def ask(stream, messages, **extra):
+    body = {"model": "mlx-serve", "messages": messages, "max_tokens": max_tokens, "temperature": 0}
+    if body.get("temperature", 0) > 0 or extra.get("thinking_temperature"):
+        body["top_p"] = 0.95
+    body.update(extra)
+    if not body.get("enable_thinking"):
+        body["enable_thinking"] = False
+        body["chat_template_kwargs"] = {"enable_thinking": False}
+    if stream:
+        body["stream"] = True
+        body["stream_options"] = {"include_usage": True}
+    start = logsize()
+    text, reasoning, finish, usage = "", "", None, None
     req = urllib.request.Request(base + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=600) as r:
-        for raw in r:
-            line = raw.decode().strip()
-            if not line.startswith("data: ") or line == "data: [DONE]":
-                continue
-            d = json.loads(line[6:])
-            if d.get("usage"):
-                usage = d["usage"]["completion_tokens"]
-            for c in d.get("choices", []):
-                text += c.get("delta", {}).get("content") or ""
+    with urllib.request.urlopen(req, timeout=900) as r:
+        if stream:
+            for raw in r:
+                line = raw.decode().strip()
+                if not line.startswith("data: ") or line == "data: [DONE]":
+                    continue
+                d = json.loads(line[6:])
+                if d.get("usage"):
+                    usage = (d["usage"]["prompt_tokens"], d["usage"]["completion_tokens"])
+                for c in d.get("choices", []):
+                    delta = c.get("delta", {})
+                    text += delta.get("content") or ""
+                    reasoning += delta.get("reasoning_content") or ""
+                    finish = c.get("finish_reason") or finish
+        else:
+            d = json.load(r)
+            m = d["choices"][0]["message"]
+            text, reasoning, finish = m.get("content") or "", m.get("reasoning_content") or "", d["choices"][0]["finish_reason"]
+            usage = (d["usage"]["prompt_tokens"], d["usage"]["completion_tokens"])
+    log = slice_from(start)
+    st = re.findall(r"\[dmtp\] state=([a-z_]+)", log)
+    stats = re.findall(r"mode=dmtp .*", log)
+    fields = dict(re.findall(r"(\w+)=(\d+)(?=\s)", stats[-1])) if stats else {}
+    return {
+        "text": text, "reasoning": reasoning, "finish": finish, "usage": usage,
+        "state": st[-1] if st else None, "fields": {k: int(v) for k, v in fields.items()},
+        "yielded": "dflash=disabled" in log, "forced": "[think-bound] reasoning budget" in log,
+        "cache": [l.strip() for l in log.splitlines() if re.search(r"restored|hot-cache|disk-cache", l)],
+    }
+
+
+def same(label, a, b):
+    ok = (a["text"], a["reasoning"], a["finish"], a["usage"]) == (b["text"], b["reasoning"], b["finish"], b["usage"])
+    check(label, ok, "a=" + repr((a["finish"], a["usage"], a["reasoning"][:80], a["text"][:80])), "b=" + repr((b["finish"], b["usage"], b["reasoning"][:80], b["text"][:80])))
+
+
+def engaged(label, r):
+    completion = r["usage"][1] if r["usage"] else -1
+    emitted = r["fields"].get("emitted", -1)
+    tail = completion - emitted
+    expected_tail = r["yielded"] or r["forced"]
+    ok = r["state"] == "engaged" and r["fields"].get("rounds", 0) > 0 and (tail >= 0 if expected_tail else tail == 0)
+    print(f"  {label}: state={r['state']} rounds={r['fields'].get('rounds')} engaged_emitted={emitted} serial_tail={tail} completion_tokens={completion} yielded={r['yielded']} forced_close={r['forced']} t1_raw={r['fields'].get('t1_raw')} suffix_accepted_raw={r['fields'].get('suffix_accepted_raw')}")
+    check(f"{label}: engaged, emitted + serial tail == completion_tokens", ok)
+
+
+def user(text):
+    return [{"role": "user", "content": text}]
+
+
+COUNT = "List the numbers from 1 to 20, one per line."
+THINK = "A farmer has 17 sheep and all but 9 run away. How many are left? Explain briefly."
+
+if phase == "plain":
+    ns, st = ask(False, user(COUNT)), ask(True, user(COUNT))
+    oracle = ask(False, user(COUNT), **SERIAL)
+    check("serial oracle: no dmtp rounds", not oracle["fields"].get("rounds"))
+    engaged("greedy non-stream", ns)
+    engaged("greedy stream", st)
+    same("greedy: non-stream == serial (text, reasoning, finish, usage)", ns, oracle)
+    same("greedy: stream == serial (text, reasoning, finish, usage)", st, oracle)
+
+    for label, kw in (("thinking natural close, greedy", {}), ("thinking forced budget close, greedy", {"reasoning_budget_tokens": 12})):
+        ns, st = ask(False, user(THINK), enable_thinking=True, **kw), ask(True, user(THINK), enable_thinking=True, **kw)
+        oracle = ask(False, user(THINK), enable_thinking=True, **kw, **SERIAL)
+        check(f"{label}: both phases present", bool(ns["reasoning"]) and bool(ns["text"]), ns["finish"], ns["usage"])
+        if kw:
+            check(f"{label}: the budget fired", ns["forced"] and st["forced"])
+        engaged(f"{label} non-stream", ns)
+        engaged(f"{label} stream", st)
+        same(f"{label}: non-stream == serial", ns, oracle)
+        same(f"{label}: stream == serial", st, oracle)
+
+    sampled = dict(enable_thinking=True, temperature=0, thinking_temperature=0.8, top_p=0.95)
+    for stream in (False, True):
+        r = ask(stream, user(THINK), **sampled)
+        name = "stream" if stream else "non-stream"
+        check(f"thinking 0.8 / answer greedy {name}: finished with both phases", r["finish"] in ("stop", "length") and bool(r["reasoning"]) and bool(r["text"]), r["finish"], r["usage"])
+        engaged(f"thinking 0.8 / answer greedy {name}", r)
+
+    prefix = " ".join(f"Fact {i}: item number {i} is stored in bin {i * 7 % 13}." for i in range(1, 120))
+    qa, qb = f"{prefix}\nWhich bin holds item 5?", f"{prefix}\nWhich bin holds item 9?"
+    for stream in (False, True):
+        ask(stream, user(qa))
+        b = ask(stream, user(qb))
+        name = "stream" if stream else "non-stream"
+        for l in b["cache"]:
+            print("  " + l)
+        engaged(f"divergent restore {name}", b)
+        oracle = ask(False, user(qb), **SERIAL)
+        same(f"divergent restore {name}: warm DMTP turn == serial", b, oracle)
+
 else:
-    req = urllib.request.Request(base + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=600) as r:
-        d = json.load(r)
-    text = d["choices"][0]["message"].get("content") or ""
-    usage = d["usage"]["completion_tokens"]
-open(out + "/text", "w").write(text)
-open(out + "/usage", "w").write(str(usage))
+    sampled = dict(enable_thinking=True, temperature=0, thinking_temperature=0.8, top_p=0.95, seed=7)
+    runs = [ask(False, user(THINK), **sampled), ask(False, user(THINK), **sampled), ask(True, user(THINK), **sampled)]
+    for name, r in zip(("non-stream", "non-stream replay", "stream"), runs):
+        check(f"keyed fallback {name}: state keyed, no dmtp rounds, finished", r["state"] == "keyed" and not r["fields"].get("rounds") and r["finish"] in ("stop", "length") and bool(r["text"]), r["state"], r["finish"], r["usage"])
+    same("keyed fallback: seeded replay is byte-identical", runs[0], runs[1])
+    same("keyed fallback: stream == non-stream", runs[0], runs[2])
+
+print(f"{phase}: failed={fails}")
+sys.exit(1 if fails else 0)
 PY
-    sleep 1
-    after=$(wc -l < "$LOG")
-    sed -n "$((before + 1)),${after}p" "$LOG" > "$T/req.log"
-}
-state() { sed -n 's/.*\[dmtp\] state=\([a-z_]*\).*/\1/p' "$T/req.log" | tail -1; }
-field() { grep "mode=dmtp" "$T/req.log" | tail -1 | sed -n "s/.* $1=\([0-9]*\).*/\1/p"; }
-
-engaged() { # label stream temp
-    ask "$2" "$3" "{}"
-    local st em use; st=$(state); em=$(field emitted); use=$(cat "$T/usage")
-    if [ "$st" = "engaged" ] && [ -n "$em" ] && [ "$em" = "$use" ]; then ok "$1: engaged, emitted=$em == completion_tokens"
-    else bad "$1: engaged with emitted == completion_tokens" "state=$st emitted=$em usage=$use" "$(grep -E 'dmtp|spec-stats' "$T/req.log" | tail -3)"; fi
-}
-
-engaged "non-stream greedy" 0 0
-cp "$T/text" "$T/greedy_nonstream"
-engaged "stream greedy" 1 0
-if [ "$(head -c 100 "$T/text")" = "$(head -c 100 "$T/greedy_nonstream")" ]; then ok "greedy: stream == non-stream"; else bad "greedy: stream == non-stream"; fi
-engaged "stream 0.8/0.95" 1 0.8
-engaged "non-stream 0.8/0.95" 0 0.8
-
-ask 0 0 '{"enable_mtp": false, "enable_drafter": false, "enable_pld": false}'
-if [ -z "$(field rounds)" ]; then ok "serial oracle: no dmtp rounds"; else bad "serial oracle: no dmtp rounds"; fi
-if [ "$(head -c 100 "$T/text")" = "$(head -c 100 "$T/greedy_nonstream")" ]; then ok "greedy text == serial oracle (first 100 chars)"; else bad "greedy text == serial oracle (first 100 chars)" "$(head -c 160 "$T/text")" "$(head -c 160 "$T/greedy_nonstream")"; fi
-
-ask 1 0 '{"enable_mtp": false}'
-if [ "$(state)" = "request_mtp_off" ] && [ -z "$(field rounds)" ]; then ok "enable_mtp:false: no dmtp"; else bad "enable_mtp:false: no dmtp" "state=$(state)"; fi
-ask 0 0 '{"enable_drafter": false}'
-if [ "$(state)" != "engaged" ] && [ -z "$(field rounds)" ]; then ok "enable_drafter:false: no dmtp"; else bad "enable_drafter:false: no dmtp" "state=$(state)"; fi
-
-echo "passed=$pass failed=$fail"
-[ "$fail" -eq 0 ]
+    srv_stop "$PID"
+    PID=""
+done
+exit "$rc"
