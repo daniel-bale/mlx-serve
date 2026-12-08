@@ -118,6 +118,11 @@ fn rowsAre(a: mlx.mlx_array, t_len: c_int, width: c_int) bool {
     return sh.len == 3 and sh[0] == 1 and sh[1] == t_len and sh[2] == width;
 }
 
+fn stateIsCanonical(g: Geometry, a: mlx.mlx_array) bool {
+    const sh = mlx.getShape(a);
+    return sh.len == 4 and sh[0] == 1 and sh[1] == g.hv and sh[2] == g.dv and sh[3] == g.dk;
+}
+
 fn sizeIs(a: mlx.mlx_array, n: c_int) bool {
     return mlx.mlx_array_size(a) == @as(usize, @intCast(n));
 }
@@ -576,6 +581,27 @@ pub fn recurSeqFoldRecord(g: Geometry, t_len: c_int, in: Inputs, swish: bool, s:
     return foldDispatch(g, t_len, in, swish, true, s);
 }
 
+fn foldRuns(kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, like: []const mlx.mlx_array, s: mlx.mlx_stream) !bool {
+    var probes: [13]mlx.mlx_array = undefined;
+    var made: usize = 0;
+    defer for (probes[0..made]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (like) |a| {
+        probes[made] = mlx.mlx_array_new();
+        made += 1;
+        const sh = mlx.getShape(a);
+        try mlx.check(mlx.mlx_zeros(&probes[made - 1], sh.ptr, sh.len, mlx.mlx_array_dtype(a), s));
+    }
+    const v = mlx.mlx_vector_array_new_data(&probes, made);
+    defer _ = mlx.mlx_vector_array_free(v);
+    var o = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(o);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&o, kernel, v, cfg, s));
+    _ = mlx.mlx_eval(o);
+    return !mlx.takeErrorIf("maximum allowed threads per threadgroup");
+}
+
 fn foldDispatch(g: Geometry, t_len: c_int, in: Inputs, swish: bool, record: bool, s: mlx.mlx_stream) !?RecurSeqFold {
     if (!mlx.streamIsGpu(s)) return null;
     if (t_len < 1 or t_len > FOLD_MAX_SEQ) return null;
@@ -588,6 +614,7 @@ fn foldDispatch(g: Geometry, t_len: c_int, in: Inputs, swish: bool, record: bool
     const st = mlx.mlx_array_dtype(in.ssm_state);
     if (st != dt and st != .float32) return null;
     if (!inputsFit(g, t_len, in, true)) return null;
+    if (record and !stateIsCanonical(g, in.ssm_state)) return null;
     const mode: usize = @intFromBool(record);
     if (k1f_cache[mode] == null) k1f_cache[mode] = if (record)
         try makeKernel("msv_gdn_decode_recur_seq_fold_record", &.{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "z", "norm_w", "eps" }, &.{ "gated", "conv_out", "state_out", "conv_in", "pk", "pv", "pg" }, K1S_FOLD_RECORD_SOURCE, HEADER)
@@ -607,6 +634,14 @@ fn foldDispatch(g: Geometry, t_len: c_int, in: Inputs, swish: bool, record: bool
     if (fold_cfgs[mode][idx] == null) fold_cfgs[mode][idx] = try buildFoldConfig(g, t_len, dt, st, swish, record);
 
     const in1 = [_]mlx.mlx_array{ in.qkv, in.a, in.b, in.conv_state, in.ssm_state, in.conv_w, in.A_log, in.dt_bias, in.q_scale, in.k_scale, in.z, in.norm_w, in.eps };
+    if (fold_ok[mode][idx] == null and !mlx.errorPending()) {
+        if (!try foldRuns(k1f_cache[mode].?, fold_cfgs[mode][idx].?, &in1, s)) {
+            fold_ok[mode][idx] = false;
+            log.info("[gdn-fold] declined at T={d}: this GPU's pipeline runs fewer than {d} threads per threadgroup\n", .{ t_len, foldNt() });
+            return null;
+        }
+        if (!mlx.errorPending()) fold_ok[mode][idx] = true;
+    }
     const v1 = mlx.mlx_vector_array_new_data(&in1, in1.len);
     defer _ = mlx.mlx_vector_array_free(v1);
     var o1 = mlx.mlx_vector_array_new();
@@ -618,20 +653,6 @@ fn foldDispatch(g: Geometry, t_len: c_int, in: Inputs, swish: bool, record: bool
         _ = mlx.mlx_array_free(a);
     };
     for (out[0..n_out], 0..) |*a, i| try mlx.check(mlx.mlx_vector_array_get(a, o1, i));
-    // A pipeline's thread limit is per GPU and known only once MLX builds it (896 for this
-    // kernel on some GPUs). The first dispatch per width evaluates here; a refusal is taken
-    // off the latch and the caller keeps the unfolded chain. Any other error stays latched.
-    if (fold_ok[mode][idx] == null and !mlx.errorPending()) {
-        _ = mlx.mlx_eval(o1);
-        if (mlx.takeErrorIf("maximum allowed threads per threadgroup")) {
-            fold_ok[mode][idx] = false;
-            log.info("[gdn-fold] declined at T={d}: this GPU's pipeline runs fewer than {d} threads per threadgroup\n", .{ t_len, foldNt() });
-            for (out) |a| _ = mlx.mlx_array_free(a);
-            return null;
-        }
-        // Only a clean eval says the pipeline runs; any other error stays latched and decides nothing.
-        if (!mlx.errorPending()) fold_ok[mode][idx] = true;
-    }
     if (record) {
         return .{ .gated = out[0], .conv_state = out[1], .ssm_state = out[2], .state_seq = .{ .ctx = null }, .conv_input = out[3], .prework = .{ .k = out[4], .v = out[5], .gb = out[6] } };
     }

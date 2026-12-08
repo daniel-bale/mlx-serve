@@ -306,7 +306,7 @@ pub fn gatedDeltaNetProjected(
             .eps = self.gdn_eps.?,
             .signs = .{ .ctx = null },
         };
-        if (gdnVerifyFoldEnabled() and gdnVerifyRecordEnabled() and projected == null and ssm.group == null) record: {
+        if (gdnVerifyFoldEnabled() and gdnVerifyRecordEnabled() and projected == null and ssm.group == null and !self.spec_capture_grouped) record: {
             const f = (try gdn_decode.recurSeqFoldRecord(geo, seq_len, ins, false, self.s)) orelse break :record;
             defer _ = mlx.mlx_array_free(f.gated);
             if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);

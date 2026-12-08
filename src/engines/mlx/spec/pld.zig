@@ -318,15 +318,15 @@ pub fn nextPld(
     // partial accept can roll back without a re-forward. Self-detecting:
     // only GatedDeltaNet layers actually populate `spec_state_seq`, so
     // pure-attention / Mamba2 / LFM2 fall through to the snapshot fallback.
-    self.ctx.capture_ssm_seq = self.ctx.ssm_entries != null;
-    var verify_logits = try xfm.forwardWith(&self.ctx, verify_input);
-    errdefer _ = mlx.mlx_array_free(verify_logits);
-    self.ctx.capture_ssm_seq = false;
     // Always free the transient capture buffers before returning, however
     // we exit this round (full accept, partial accept, or error).
     defer if (self.ctx.ssm_entries) |entries| {
         for (entries) |*entry| transformer_mod.ssmFreeSpecCapture(entry);
     };
+    self.ctx.capture_ssm_seq = self.ctx.ssm_entries != null;
+    var verify_logits = try xfm.forwardWith(&self.ctx, verify_input);
+    errdefer _ = mlx.mlx_array_free(verify_logits);
+    self.ctx.capture_ssm_seq = false;
     // verify_logits shape [1, 1+m, V]. Sliced and freed below.
     self.pld_attempted += 1;
 

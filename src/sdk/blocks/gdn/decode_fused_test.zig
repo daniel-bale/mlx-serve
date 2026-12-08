@@ -1799,8 +1799,15 @@ fn gdnDecodeRecordCase(s: mlx.mlx_stream, dt: mlx.mlx_dtype, st: mlx.mlx_dtype, 
     defer _ = mlx.mlx_array_free(eps_arr);
     const in = gdn_decode.Inputs{ .qkv = qkv, .z = z, .a = a_in, .b = b_in, .conv_state = conv_state, .ssm_state = ssm_state, .conv_w = conv_w, .A_log = A_log, .dt_bias = dt_bias, .q_scale = q_scale, .k_scale = k_scale, .norm_w = norm_w, .eps = eps_arr, .signs = .{ .ctx = null } };
 
+    var flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat);
+    try mlx.check(mlx.mlx_reshape(&flat, ssm_state, &[_]c_int{ hv, dv, dk }, 3, s));
+    var unshaped = in;
+    unshaped.ssm_state = flat;
+    try std.testing.expect(try gdn_decode.recurSeqFoldRecord(g, t_len, unshaped, false, s) == null);
+
     const cap = (try gdn_decode.recurSeqFold(g, t_len, in, false, s)) orelse {
-        if (gdn_decode.foldDeclined(t_len)) return;
+        if (gdn_decode.foldDeclined(t_len)) return error.SkipZigTest;
         return error.FoldDeclined;
     };
     defer inline for (.{ cap.gated, cap.conv_state, cap.ssm_state, cap.state_seq, cap.conv_input }) |a| {
@@ -1810,6 +1817,7 @@ fn gdnDecodeRecordCase(s: mlx.mlx_stream, dt: mlx.mlx_dtype, st: mlx.mlx_dtype, 
     defer inline for (.{ rec.gated, rec.conv_state, rec.ssm_state, rec.conv_input, rec.prework.k, rec.prework.v, rec.prework.gb }) |a| {
         _ = mlx.mlx_array_free(a);
     };
+    try std.testing.expect(!mlx.arrayIsAvailable(cap.gated) and !mlx.arrayIsAvailable(rec.gated));
     try std.testing.expect(rec.state_seq.ctx == null);
     try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(cap.gated, rec.gated, s));
     try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(cap.conv_state, rec.conv_state, s));

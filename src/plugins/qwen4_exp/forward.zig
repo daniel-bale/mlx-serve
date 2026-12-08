@@ -147,7 +147,9 @@ pub fn forwardQwen4VerifyRows(
     }
 
     self.spec_capture_ssm = true;
+    self.spec_capture_grouped = true;
     defer self.spec_capture_ssm = false;
+    defer self.spec_capture_grouped = false;
     for (0..layerCap(cfg.num_hidden_layers)) |layer_idx| {
         const layer = &layers[layer_idx];
         var group_projection = true;
@@ -2474,7 +2476,7 @@ test "qwen4 GDN trunk: a compact verify record rolled back to zero, partial and 
     };
     const none = mlx.mlx_array{ .ctx = null };
     const la: LinearAttnWeights = .{ .qkv_w = w[0], .qkv_s = none, .qkv_b = none, .z_w = w[1], .z_s = none, .z_b = none, .a_w = w[2], .a_s = none, .a_b = none, .b_w = w[3], .b_s = none, .b_b = none, .conv1d_w = w[4], .A_log = a_log, .dt_bias = dt_bias, .norm_w = w[5], .out_w = none, .out_s = none, .out_b = none };
-    const x = try attn256RandBf16(rnd, &.{ 1, 16, 1 }, s);
+    const x = try attn256RandBf16(rnd, &.{ 1, 20, 1 }, s);
     defer _ = mlx.mlx_array_free(x);
     const state = try attn256RandBf16(rnd, &.{ 1, 8, 128, 128 }, s);
     defer _ = mlx.mlx_array_free(state);
@@ -2524,9 +2526,16 @@ test "qwen4 GDN trunk: a compact verify record rolled back to zero, partial and 
         try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(ser.ssm_state, rec.ssm_state, s));
         try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(ser.conv_state, rec.conv_state, s));
 
-        const next_rec = try run.window(&rec, kept, 8, s);
+        ssmFreeSpecCapture(&rec);
+        try testing.expect(rec.spec_state_seq.ctx == null and rec.spec_state_in.ctx == null and rec.spec_prework.k.ctx == null and rec.spec_conv_input.ctx == null);
+        _ = mlx.mlx_array_free(try run.window(&rec, kept, 1, s));
+        _ = mlx.mlx_array_free(try run.window(&ser, kept, 1, s));
+        try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(ser.ssm_state, rec.ssm_state, s));
+        try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(ser.conv_state, rec.conv_state, s));
+
+        const next_rec = try run.window(&rec, kept + 1, 8, s);
         defer _ = mlx.mlx_array_free(next_rec);
-        const next_ser = try run.window(&ser, kept, 8, s);
+        const next_ser = try run.window(&ser, kept + 1, 8, s);
         defer _ = mlx.mlx_array_free(next_ser);
         try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(next_ser, next_rec, s));
         try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(ser.ssm_state, rec.ssm_state, s));

@@ -645,6 +645,9 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     defer self.ctx.capture_layers = null;
     // Per-position SSM capture on a GDN trunk so partial accept can roll
     // back the recurrent state without re-forwarding (mirrors nextMtp).
+    defer if (self.ctx.ssm_entries) |entries| {
+        for (entries) |*entry| transformer_mod.ssmFreeSpecCapture(entry);
+    };
     self.ctx.ple_defer = true;
     self.ctx.capture_ssm_seq = self.ctx.ssm_entries != null;
     var verify_logits = xfm.forwardWith(&self.ctx, verify_input) catch |e| {
@@ -657,9 +660,6 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     self.ctx.ple_defer = false;
     self.ctx.capture_ssm_seq = false;
     if (!Transformer.deferredPleOnGpu(&self.ctx)) try xfm.flushDeferredPle(&self.ctx);
-    defer if (self.ctx.ssm_entries) |entries| {
-        for (entries) |*entry| transformer_mod.ssmFreeSpecCapture(entry);
-    };
     self.dflash_attempted += 1;
     if (tracing) {
         // Captures ride the same forward — eval them here or their cost
