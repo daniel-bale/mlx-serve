@@ -113,7 +113,7 @@ pub fn lendTrunk(xfm: *Transformer) void {
 }
 
 /// The engine's context of the serial forward in flight, for the qwen4_exp plugin (`leave` clears it).
-pub fn enter(ctx: *const ForwardCtx) void {
+pub fn enter(ctx: *ForwardCtx) void {
     qwen4.engineCtx().* = ctx;
 }
 

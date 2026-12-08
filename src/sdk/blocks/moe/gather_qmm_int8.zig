@@ -28,52 +28,99 @@ pub const Projection = enum { gate_up, down };
 pub const COST_GATE_UP: u8 = 8;
 pub const COST_DOWN: u8 = 16;
 
+pub const MIN_TOKENS: c_int = 512;
+
+pub fn asked(tokens: c_int, verify_rows: bool) u8 {
+    if (verify_rows or tokens < MIN_TOKENS) return 0;
+    const set = arms();
+    return (if (set.gate_up) COST_GATE_UP else 0) | (if (set.down) COST_DOWN else 0);
+}
+
 pub const Trace = struct {
     pub const CAP = 64;
     pub const MAX_LAYER = 128;
-    pub const Run = struct { start: u32, len: u32, gate_up: u128 = 0, down: u128 = 0 };
+    pub const Run = struct {
+        start: u32,
+        len: u32,
+        count: u32 = 1,
+        gate_up_asked: u128 = 0,
+        gate_up: u128 = 0,
+        down_asked: u128 = 0,
+        down: u128 = 0,
 
+        fn sameLayers(a: Run, b: Run) bool {
+            return a.gate_up_asked == b.gate_up_asked and a.gate_up == b.gate_up and a.down_asked == b.down_asked and a.down == b.down;
+        }
+    };
+    pub const Line = struct { text: []const u8, shown: u32, omitted: u32 };
+
+    staged: [2]Run = undefined,
+    n_staged: u8 = 0,
     runs: [CAP]Run = undefined,
     n: u8 = 0,
-    dropped: u32 = 0,
+    lost: u32 = 0,
 
-    pub fn note(self: *Trace, start: usize, len: usize, layer: usize, bits: u8) void {
-        if (bits & (COST_GATE_UP | COST_DOWN) == 0) return;
+    pub fn note(self: *Trace, start: usize, len: usize, layer: usize, want: u8, ran: u8) void {
+        if (want & (COST_GATE_UP | COST_DOWN) == 0) return;
         if (layer >= MAX_LAYER) {
-            self.dropped +|= 1;
+            self.lost +|= 1;
             return;
         }
-        if (self.n == 0 or self.runs[self.n - 1].start != start) {
-            if (self.n == CAP) {
-                self.dropped +|= 1;
+        const open = self.n_staged > 0 and self.staged[self.n_staged - 1].start == start and self.staged[self.n_staged - 1].len == len;
+        if (!open) {
+            if (self.n_staged == self.staged.len) {
+                self.lost +|= 1;
                 return;
             }
-            self.runs[self.n] = .{ .start = @intCast(start), .len = @intCast(len) };
-            self.n += 1;
+            self.staged[self.n_staged] = .{ .start = @intCast(start), .len = @intCast(len) };
+            self.n_staged += 1;
         }
         const bit = @as(u128, 1) << @intCast(layer);
-        const r = &self.runs[self.n - 1];
-        if (bits & COST_GATE_UP != 0) r.gate_up |= bit;
-        if (bits & COST_DOWN != 0) r.down |= bit;
+        const r = &self.staged[self.n_staged - 1];
+        if (want & COST_GATE_UP != 0) r.gate_up_asked |= bit;
+        if (want & COST_DOWN != 0) r.down_asked |= bit;
+        if (ran & COST_GATE_UP != 0) r.gate_up |= bit;
+        if (ran & COST_DOWN != 0) r.down |= bit;
     }
 
-    pub fn add(self: *Trace, o: Trace) void {
-        self.dropped +|= o.dropped;
-        for (o.runs[0..o.n]) |r| {
-            if (self.n == CAP) {
-                self.dropped +|= 1;
+    pub fn stageFrom(self: *Trace, o: *const Trace) void {
+        for (o.staged[0..o.n_staged]) |r| {
+            if (self.n_staged == self.staged.len) {
+                self.lost +|= 1;
                 continue;
             }
-            self.runs[self.n] = r;
-            self.n += 1;
+            self.staged[self.n_staged] = r;
+            self.n_staged += 1;
         }
+    }
+
+    pub fn commit(self: *Trace) void {
+        if (self.n_staged == 0) return;
+        const r = self.staged[0];
+        self.staged[0] = self.staged[1];
+        self.n_staged -= 1;
+        if (self.n > 0) {
+            const last = &self.runs[self.n - 1];
+            if (last.len == r.len and last.sameLayers(r) and @as(u64, last.start) + @as(u64, last.len) * last.count == r.start) {
+                last.count += 1;
+                return;
+            }
+        }
+        if (self.n == CAP) {
+            self.lost +|= 1;
+            return;
+        }
+        self.runs[self.n] = r;
+        self.n += 1;
     }
 
     pub fn take(self: *Trace) ?Trace {
-        const t = self.*;
+        var t = self.*;
+        t.n_staged = 0;
+        self.n_staged = 0;
         self.n = 0;
-        self.dropped = 0;
-        return if (t.n == 0 and t.dropped == 0) null else t;
+        self.lost = 0;
+        return if (t.n == 0 and t.lost == 0) null else t;
     }
 
     fn layers(buf: []u8, mask: u128) []const u8 {
@@ -86,29 +133,53 @@ pub const Trace = struct {
             }
             var j = i;
             while (j + 1 < MAX_LAYER and mask >> @intCast(j + 1) & 1 == 1) j += 1;
-            const piece = (if (j == i) std.fmt.bufPrint(buf[n..], "{s}{d}", .{ if (n > 0) "," else "", i }) else std.fmt.bufPrint(buf[n..], "{s}{d}-{d}", .{ if (n > 0) "," else "", i, j })) catch break;
+            const sep: []const u8 = if (n > 0) "," else "";
+            const piece = (if (j == i) std.fmt.bufPrint(buf[n..], "{s}{d}", .{ sep, i }) else std.fmt.bufPrint(buf[n..], "{s}{d}-{d}", .{ sep, i, j })) catch {
+                const dots = "...";
+                const at = @min(n, buf.len - dots.len);
+                @memcpy(buf[at..][0..dots.len], dots);
+                return buf[0 .. at + dots.len];
+            };
             n += piece.len;
             i = j + 1;
         }
         return buf[0..n];
     }
 
-    pub fn line(self: Trace, out: []u8) []const u8 {
-        var n: usize = 0;
-        n += (std.fmt.bufPrint(out, "[moe-int8] prefill chunks={d} dropped={d}", .{ self.n, self.dropped }) catch return out[0..0]).len;
-        var i: usize = 0;
-        while (i < self.n) {
-            var j = i;
-            while (j + 1 < self.n and self.runs[j + 1].start == self.runs[j].start + self.runs[j].len and
-                self.runs[j + 1].gate_up == self.runs[i].gate_up and self.runs[j + 1].down == self.runs[i].down) j += 1;
-            var gu: [96]u8 = undefined;
-            var dn: [96]u8 = undefined;
-            const span = self.runs[j].start + self.runs[j].len - self.runs[i].start;
-            const piece = std.fmt.bufPrint(out[n..], " | {d}+{d} x{d} gate_up=[{s}] down=[{s}]", .{ self.runs[i].start, span, j - i + 1, layers(&gu, self.runs[i].gate_up), layers(&dn, self.runs[i].down) }) catch break;
-            n += piece.len;
-            i = j + 1;
-        }
+    fn item(out: []u8, r: Run) []const u8 {
+        var a: [320]u8 = undefined;
+        var b: [320]u8 = undefined;
+        var c: [320]u8 = undefined;
+        var d: [320]u8 = undefined;
+        const gate_miss = r.gate_up_asked & ~r.gate_up;
+        const down_miss = r.down_asked & ~r.down;
+        var n: usize = (std.fmt.bufPrint(out, " | {d}+{d} x{d} gate_up=[{s}] down=[{s}]", .{ r.start, r.len, r.count, layers(&a, r.gate_up), layers(&b, r.down) }) catch return out[0..0]).len;
+        if (gate_miss != 0) n += (std.fmt.bufPrint(out[n..], " gate_up_declined=[{s}]", .{layers(&c, gate_miss)}) catch return out[0..0]).len;
+        if (down_miss != 0) n += (std.fmt.bufPrint(out[n..], " down_declined=[{s}]", .{layers(&d, down_miss)}) catch return out[0..0]).len;
         return out[0..n];
+    }
+
+    fn written(r: anyerror![]u8) usize {
+        return if (r) |v| v.len else |_| 0;
+    }
+
+    pub fn line(self: *const Trace, out: []u8) Line {
+        const reserve = 48;
+        var total: u32 = 0;
+        for (self.runs[0..self.n]) |r| total += r.count;
+        var n: usize = (std.fmt.bufPrint(out, "[moe-int8] prefill chunks={d}", .{total}) catch return .{ .text = out[0..0], .shown = 0, .omitted = total }).len;
+        var shown: u32 = 0;
+        var buf: [1536]u8 = undefined;
+        for (self.runs[0..self.n]) |r| {
+            const text = item(&buf, r);
+            if (text.len == 0 or n + text.len + reserve > out.len) break;
+            @memcpy(out[n..][0..text.len], text);
+            n += text.len;
+            shown += r.count;
+        }
+        if (shown < total) n += written(std.fmt.bufPrint(out[n..], " | omitted={d}", .{total - shown}));
+        if (self.lost > 0) n += written(std.fmt.bufPrint(out[n..], " | lost={d}", .{self.lost}));
+        return .{ .text = out[0..n], .shown = shown, .omitted = total - shown };
     }
 };
 
@@ -406,24 +477,101 @@ test "int8 moe identity: off keeps the old namespace and key, each other mode is
     for (1..4) |i| for (0..i) |j| try testing.expect(keys[i] != keys[j]);
 }
 
-test "int8 moe trace: layers and chunks of a completed prefill read back, equal neighbours merge" {
+fn tracing(widths: []const usize, layer_count: usize, want: u8, ran: u8) Trace {
     var t: Trace = .{};
-    for ([_]usize{ 0, 4096, 8192 }) |start| {
-        for (0..4) |layer| t.note(start, 4096, layer, COST_GATE_UP | COST_DOWN);
-        t.note(start, 4096, 5, COST_DOWN);
-        t.note(start, 4096, 6, 4);
+    var at: usize = 0;
+    for (widths) |w| {
+        for (0..layer_count) |layer| t.note(at, w, layer, want, ran);
+        t.commit();
+        at += w;
     }
-    t.note(12288, 100, 2, COST_DOWN);
-    var buf: [512]u8 = undefined;
-    const got = t.line(&buf);
-    try testing.expectEqualStrings("[moe-int8] prefill chunks=4 dropped=0 | 0+12288 x3 gate_up=[0-3] down=[0-3,5] | 12288+100 x1 gate_up=[] down=[2]", got);
-    var other: Trace = .{};
-    other.add(t.take().?);
+    return t;
+}
+
+test "int8 moe trace: three grouped 1024-token slots each keep their own span, layers and declines" {
+    var slots: [3]Trace = .{ .{}, .{}, .{} };
+    for (&slots, 0..) |*t, i| {
+        for (0..40) |layer| t.note(0, 1024, layer, COST_GATE_UP | COST_DOWN, if (i == 1 and layer % 2 == 1) 0 else COST_GATE_UP | COST_DOWN);
+    }
+    for (&slots) |*t| {
+        try testing.expectEqual(@as(u8, 1), t.n_staged);
+        t.commit();
+    }
+    var buf: [1024]u8 = undefined;
+    const first = slots[0].line(&buf);
+    try testing.expectEqualStrings("[moe-int8] prefill chunks=1 | 0+1024 x1 gate_up=[0-39] down=[0-39]", first.text);
+    var other: [1024]u8 = undefined;
+    const second = slots[1].line(&other);
+    try testing.expect(std.mem.indexOf(u8, second.text, "gate_up=[0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38] down=[0,2,4") != null);
+    try testing.expect(std.mem.indexOf(u8, second.text, "gate_up_declined=[1,3,5") != null);
+    try testing.expectEqualStrings(first.text, slots[2].line(&buf).text);
+}
+
+test "int8 moe trace: a forward whose evaluation failed is never committed, and the next chunk starts clean" {
+    var t: Trace = .{};
+    for (0..4) |layer| t.note(0, 512, layer, COST_DOWN, COST_DOWN);
     try testing.expectEqual(@as(?Trace, null), t.take());
-    try testing.expectEqual(@as(u8, 4), other.n);
+    for (0..4) |layer| t.note(512, 1024, layer, COST_DOWN, 0);
+    t.commit();
+    var buf: [512]u8 = undefined;
+    const got = t.take().?;
+    try testing.expectEqualStrings("[moe-int8] prefill chunks=1 | 512+1024 x1 gate_up=[] down=[] down_declined=[0-3]", got.line(&buf).text);
+}
+
+test "int8 moe trace: chunk widths and offsets stay apart, only equal neighbours merge, a chunk that declined everything is kept" {
+    var buf: [512]u8 = undefined;
+    const widening = tracing(&.{ 512, 1024 }, 3, COST_GATE_UP, COST_GATE_UP);
+    const narrowing = tracing(&.{ 1024, 512 }, 3, COST_GATE_UP, COST_GATE_UP);
+    try testing.expectEqualStrings("[moe-int8] prefill chunks=2 | 0+512 x1 gate_up=[0-2] down=[] | 512+1024 x1 gate_up=[0-2] down=[]", widening.line(&buf).text);
+    try testing.expectEqualStrings("[moe-int8] prefill chunks=2 | 0+1024 x1 gate_up=[0-2] down=[] | 1024+512 x1 gate_up=[0-2] down=[]", narrowing.line(&buf).text);
+    const same = tracing(&.{ 512, 512, 512 }, 2, COST_DOWN, COST_DOWN);
+    try testing.expectEqualStrings("[moe-int8] prefill chunks=3 | 0+512 x3 gate_up=[] down=[0-1]", same.line(&buf).text);
+    const declined = tracing(&.{512}, 2, COST_GATE_UP | COST_DOWN, 0);
+    try testing.expectEqualStrings("[moe-int8] prefill chunks=1 | 0+512 x1 gate_up=[] down=[] gate_up_declined=[0-1] down_declined=[0-1]", declined.line(&buf).text);
     var none: Trace = .{};
-    none.note(0, 64, 3, 4);
-    try testing.expectEqual(@as(?Trace, null), none.take());
+    none.note(0, 64, 3, 0, 0);
+    try testing.expectEqual(@as(u8, 0), none.n_staged);
+}
+
+test "int8 moe trace: a full meter buffer reports what it left out, and a full record reports what it lost" {
+    var t: Trace = .{};
+    var at: usize = 0;
+    for (0..64) |chunk| {
+        for (0..40) |layer| t.note(at, 512, layer, COST_GATE_UP | COST_DOWN, if (chunk % 2 == 0) COST_GATE_UP else COST_DOWN);
+        t.commit();
+        at += 512;
+    }
+    try testing.expectEqual(@as(u8, 64), t.n);
+    var buf: [1024]u8 = undefined;
+    const got = t.line(&buf);
+    try testing.expect(got.omitted > 0 and got.shown > 0);
+    try testing.expectEqual(@as(u32, 64), got.shown + got.omitted);
+    var want: [32]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, got.text, std.fmt.bufPrint(&want, "omitted={d}", .{got.omitted}) catch unreachable) != null);
+    try testing.expect(got.text.len <= buf.len);
+    for (0..3) |extra| {
+        for (0..2) |layer| t.note(at + extra * 512, 512, layer, COST_DOWN, COST_DOWN);
+        t.commit();
+    }
+    try testing.expectEqual(@as(u32, 3), t.lost);
+    try testing.expect(std.mem.indexOf(u8, t.line(&buf).text, "lost=3") != null);
+    const taken = t.take().?;
+    try testing.expectEqual(@as(u32, 3), taken.lost);
+    try testing.expectEqual(@as(?Trace, null), t.take());
+}
+
+test "int8 moe trace: the chunk is committed before the tail that follows it" {
+    var t: Trace = .{};
+    for (0..2) |layer| t.note(0, 1024, layer, COST_DOWN, COST_DOWN);
+    for (0..2) |layer| t.note(1024, 600, layer, COST_DOWN, 0);
+    t.commit();
+    try testing.expectEqual(@as(u8, 1), t.n_staged);
+    var solo: Trace = .{};
+    solo.stageFrom(&t);
+    try testing.expectEqual(@as(u8, 1), solo.n_staged);
+    t.commit();
+    var buf: [512]u8 = undefined;
+    try testing.expectEqualStrings("[moe-int8] prefill chunks=2 | 0+1024 x1 gate_up=[] down=[0-1] | 1024+600 x1 gate_up=[] down=[] down_declined=[0-1]", t.line(&buf).text);
 }
 
 test "int8 moe identity: only a qwen4 model on a NAX GPU takes the switch into its cache identity" {

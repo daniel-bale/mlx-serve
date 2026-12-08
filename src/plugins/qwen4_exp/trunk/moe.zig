@@ -497,6 +497,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     } else if (do_sort) {
         gather_qmv_rows.moeStats().moe_sorted_layers +%= 1;
         cost_arm = 2;
+        self.int8_moe_asked |= gqmm_int8.asked(B * S, self.verifyFeatureEnabled(.routing, skip_shared, B, S));
         // ── Global-sort prefill path ──
 
         // Flatten inds → [N] where N = B*S*K
@@ -1333,16 +1334,14 @@ pub fn moeRoutingClosureCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vect
     return 0;
 }
 
-const INT8_MIN_TOKENS: c_int = 512;
-
 fn int8GateUpEligible(cfg: anytype, mw: *const MoeMlpWeights, gate_qp: QuantParams, up_qp: QuantParams, clamp: ?u32, tokens: c_int) bool {
-    return gqmm_int8.arms().gate_up and tokens >= INT8_MIN_TOKENS and cfg.hidden_act == .silu and clamp != null and clamp.? == 0 and
+    return gqmm_int8.arms().gate_up and tokens >= gqmm_int8.MIN_TOKENS and cfg.hidden_act == .silu and clamp != null and clamp.? == 0 and
         gate_qp.mode == .affine and up_qp.mode == .affine and gate_qp.bits == up_qp.bits and gate_qp.group_size == up_qp.group_size and
         mw.gate_expert_scale.ctx == null and mw.up_expert_scale.ctx == null;
 }
 
 fn int8Down(self: *Trunk, cfg: anytype, act: mlx.mlx_array, mw: *const MoeMlpWeights, down_qp: QuantParams, sorted_inds: mlx.mlx_array, tokens: c_int, verify_rows: bool) !?mlx.mlx_array {
-    if (verify_rows or !gqmm_int8.arms().down or tokens < INT8_MIN_TOKENS or down_qp.mode != .affine) return null;
+    if (verify_rows or !gqmm_int8.arms().down or tokens < gqmm_int8.MIN_TOKENS or down_qp.mode != .affine) return null;
     const bank = gqmm_int8.Bank{ .w = mw.switch_down_w, .sc = mw.switch_down_s, .bi = mw.switch_down_b };
     const experts: c_int = @intCast(cfg.num_experts);
     if (!gqmm_int8.preflight(.down, act, experts, &.{bank}, down_qp.bits, down_qp.group_size, self.s)) return null;

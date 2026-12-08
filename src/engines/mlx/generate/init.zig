@@ -647,6 +647,7 @@ pub fn initWithOptions(
             // the thread: Metal returns zeros before it aborts, so a later read let the
             // write-through index garbage and a co-tenant decode eat the latch.
             try mlx.checkError();
+            ctx.int8_moe.commit();
 
             // Phase 1: snapshot SSM state at stride-aligned boundaries.
             // We snapshot AFTER the eval above so the underlying buffers
@@ -1097,6 +1098,7 @@ pub fn initWithOptions(
         try mlx.check(mlx.mlx_array_eval(sample_lazy));
         var first_val: i32 = 0;
         try mlx.check(mlx.mlx_array_item_int32(&first_val, sample_lazy));
+        ctx.int8_moe.commit();
         _ = mlx.mlx_array_free(sample_lazy);
 
         const mtp_cost_profile: mtp_mod.MtpCostProfile = if (mtp_active)
@@ -1225,6 +1227,7 @@ pub fn initWithOptions(
         try mlx.check(mlx.mlx_array_eval(sample_lazy));
         var first_val: i32 = 0;
         try mlx.check(mlx.mlx_array_item_int32(&first_val, sample_lazy));
+        ctx.int8_moe.commit();
         _ = mlx.mlx_array_free(sample_lazy);
         // t1's own distribution comes from the prefill's final forward and
         // is invisible to the decode loop — read it here or the first
@@ -1283,6 +1286,7 @@ pub fn initWithOptions(
     try mlx.check(mlx.mlx_array_eval(lazy_token));
     var val: i32 = 0;
     try mlx.check(mlx.mlx_array_item_int32(&val, lazy_token));
+    ctx.int8_moe.commit();
     _ = mlx.mlx_array_free(lazy_token);
     // See the skip_lazy_preforward branch: t1's distribution lives only in
     // the prefill's own output, so it is read here, against the id that was

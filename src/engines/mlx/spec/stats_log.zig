@@ -39,6 +39,10 @@ pub fn logQsaArms(self: *Generator) void {
     // union of every slot that decoded or prefilled since the last
     // finisher reset it.
     plugin_settle.logMeters(self.xfm, &self.ctx);
+    if (self.ctx.int8_moe.take()) |t| {
+        var buf: [2048]u8 = undefined;
+        log.info("  {s}\n", .{t.line(&buf).text});
+    }
     const c = self.ctx.qsa_arms.take() orelse return;
     const arm = c.majority() orelse return;
     log.info(
