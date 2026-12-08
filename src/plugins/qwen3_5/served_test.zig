@@ -1042,7 +1042,9 @@ const DISPATCH_TOKENS = 16;
 
 const Dispatched = struct { ids: [DISPATCH_TOKENS]u32 = undefined, rounds: u64 = 0, displaced: u64 = 0, kept: u64 = 0 };
 
-fn dispatched(p: *Pair, dm: ?*dflash_mod.DflashModel, pattern: []const u32, joint: bool, pause_first: bool) !Dispatched {
+const FirstCopy = enum { normal, paused, full_chain };
+
+fn dispatched(p: *Pair, dm: ?*dflash_mod.DflashModel, pattern: []const u32, joint: bool, first_copy: FirstCopy) !Dispatched {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     try p.xfm.resetCache();
@@ -1054,7 +1056,8 @@ fn dispatched(p: *Pair, dm: ?*dflash_mod.DflashModel, pattern: []const u32, join
     var gen = try Generator.initWithOptions(io, a, &p.xfm, &tok_dummy, &prompt, DISPATCH_TOKENS, SamplingParams{ .temperature = 0.0 }, &.{}, if (dm) |m| .{ .dflash_enabled = true, .dflash = m } else .{ .skip_lazy_preforward = true });
     defer gen.deinit(a);
     gen.next_token_id = pattern[prompt.len % pattern.len];
-    gen.dflash_copy_silent = @intFromBool(pause_first);
+    gen.dflash_copy_silent = @intFromBool(first_copy == .paused);
+    gen.dflash_copy_misses = @intFromBool(first_copy == .full_chain);
     var out: Dispatched = .{};
     if (dm == null) {
         for (&out.ids) |*t| t.* = (try gen.next(a)).?;
@@ -1065,7 +1068,11 @@ fn dispatched(p: *Pair, dm: ?*dflash_mod.DflashModel, pattern: []const u32, join
         const attempted = gen.dflash_attempted;
         const res = (try gen.nextDflash(a)) orelse break;
         defer a.free(res.tokens);
-        if (pause_first and n == 0) {
+        if (first_copy == .full_chain and n == 0) {
+            // A verified copy clears the seeded miss on acceptance or increments it on rejection.
+            try testing.expect(gen.dflash_copy_misses == 0 or gen.dflash_copy_misses == 2);
+        }
+        if (first_copy == .paused and n == 0) {
             try testing.expectEqual(0, gen.dflash_copy_silent);
             try testing.expectEqual(0, gen.dflash_joint_rounds);
         }
@@ -1101,17 +1108,19 @@ test "qwen3_5 served: the production dispatch with the joint round on equals ser
 
     const nodes = dflash_tree.dflashTreeNodes(dm.config.block_size - 1);
     if (nodes <= copy_pattern.len) {
-        const serial_chain = try dispatched(&p, null, &copy_pattern, false, false);
-        const chain = try dispatched(&p, &dm, &copy_pattern, true, false);
-        try testing.expectEqualSlices(u32, &serial_chain.ids, &chain.ids);
-        try testing.expectEqual(0, chain.rounds);
+        const serial_chain = try dispatched(&p, null, &copy_pattern, false, .normal);
+        for ([_]bool{ false, true }) |joint| {
+            const chain = try dispatched(&p, &dm, &copy_pattern, joint, .full_chain);
+            try testing.expectEqualSlices(u32, &serial_chain.ids, &chain.ids);
+            try testing.expectEqual(0, chain.rounds);
+        }
     }
 
     const pattern: []const u32 = if (nodes > copy_pattern.len) &copy_pattern else copy_pattern[8..];
-    const serial = try dispatched(&p, null, pattern, false, false);
-    const off = try dispatched(&p, &dm, pattern, false, false);
-    const one = try dispatched(&p, &dm, pattern, true, false);
-    const paused = try dispatched(&p, &dm, pattern, true, true);
+    const serial = try dispatched(&p, null, pattern, false, .normal);
+    const off = try dispatched(&p, &dm, pattern, false, .normal);
+    const one = try dispatched(&p, &dm, pattern, true, .normal);
+    const paused = try dispatched(&p, &dm, pattern, true, .paused);
     try testing.expectEqualSlices(u32, &serial.ids, &paused.ids);
     try testing.expectEqualSlices(u32, &serial.ids, &off.ids);
     try testing.expectEqualSlices(u32, &serial.ids, &one.ids);
