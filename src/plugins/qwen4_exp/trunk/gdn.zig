@@ -36,6 +36,7 @@ const gdnNormGateFused = decode_fused.gdnNormGateFused;
 const gdnPrefillFusedFor = decode_fused.gdnPrefillFusedFor;
 const gdnPreworkFused = decode_fused.gdnPreworkFused;
 const gdnVerifyFoldEnabled = decode_fused.gdnVerifyFoldEnabled;
+const gdnVerifyRecordEnabled = decode_fused.gdnVerifyRecordEnabled;
 const kernels = @import("../../../sdk/blocks/gdn/kernels.zig");
 const GdnRoute = kernels.GdnRoute;
 const GDN_BLOCK_T = kernels.GDN_BLOCK_T;
@@ -60,6 +61,18 @@ pub fn gatedDeltaNet(
     is_prefill: bool,
 ) !mlx.mlx_array {
     return self.gatedDeltaNetProjected(x, la, ssm, layer_idx, batch, seq_len, is_prefill, null, false);
+}
+
+fn dropCompactRecord(ssm: *SSMCacheEntry) void {
+    inline for (.{ &ssm.spec_state_in, &ssm.spec_prework.k, &ssm.spec_prework.v, &ssm.spec_prework.gb }) |a| if (a.ctx != null) {
+        _ = mlx.mlx_array_free(a.*);
+        a.* = .{ .ctx = null };
+    };
+}
+
+fn dropStateCapture(ssm: *SSMCacheEntry) void {
+    if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
+    ssm.spec_state_seq = .{ .ctx = null };
 }
 
 /// Takes ownership of supplied projection slices; recurrent state remains per request.
@@ -293,12 +306,31 @@ pub fn gatedDeltaNetProjected(
             .eps = self.gdn_eps.?,
             .signs = .{ .ctx = null },
         };
+        if (gdnVerifyFoldEnabled() and gdnVerifyRecordEnabled() and projected == null and ssm.group == null) record: {
+            const f = (try gdn_decode.recurSeqFoldRecord(geo, seq_len, ins, false, self.s)) orelse break :record;
+            defer _ = mlx.mlx_array_free(f.gated);
+            if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);
+            ssm.spec_conv_input = f.conv_input;
+            dropStateCapture(ssm);
+            dropCompactRecord(ssm);
+            ssm.spec_state_in = ssm.ssm_state;
+            ssm.spec_prework = f.prework;
+            _ = mlx.mlx_array_free(ssm.conv_state);
+            ssm.conv_state = f.conv_state;
+            ssm.ssm_state = f.ssm_state;
+            if (!decode_fused.gdn_verify_record_engaged) {
+                decode_fused.gdn_verify_record_engaged = true;
+                log.info("[gdn] verify record engaged: S={d} Hk={d} Hv={d}\n", .{ seq_len, num_k_heads, num_v_heads });
+            }
+            return if (skip_output) standinRef(f.gated) else self.qmatmul(f.gated, la.out_w, la.out_s, la.out_b);
+        }
         // A chain in one dispatch: recurrence, norm-gate and the rollback conv input.
         if (gdnVerifyFoldEnabled()) fold: {
             const f = (try gdn_decode.recurSeqFold(geo, seq_len, ins, false, self.s)) orelse break :fold;
             defer _ = mlx.mlx_array_free(f.gated);
             if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);
             ssm.spec_conv_input = f.conv_input;
+            dropCompactRecord(ssm);
             if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
             ssm.spec_state_seq = f.state_seq;
             _ = mlx.mlx_array_free(ssm.conv_state);
@@ -331,6 +363,7 @@ pub fn gatedDeltaNetProjected(
         }
         if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);
         ssm.spec_conv_input = conv_input;
+        dropCompactRecord(ssm);
         if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
         ssm.spec_state_seq = r.state_seq;
         _ = mlx.mlx_array_free(ssm.conv_state);
@@ -568,6 +601,7 @@ pub fn gatedDeltaNetProjected(
         _ = mlx.mlx_array_free(ssm.ssm_state);
         ssm.ssm_state = r.state;
         if (self.spec_capture_ssm) {
+            dropCompactRecord(ssm);
             if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
             ssm.spec_state_seq = r.state_seq;
         }
@@ -607,6 +641,7 @@ pub fn gatedDeltaNetProjected(
         // Stash the per-position sequence for rollback (takes ownership).
         var state_seq = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_vector_array_get(&state_seq, outputs_vec, 1));
+        dropCompactRecord(ssm);
         if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
         ssm.spec_state_seq = state_seq;
 

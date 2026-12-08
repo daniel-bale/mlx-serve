@@ -36,7 +36,23 @@ pub const K1S_SOURCE = K1S_HEAD ++ "\n    if (lane == 0) y[(t * HV + hv) * DV + 
 // folded in. A head's 128 y values stay in threadgroup
 // memory, rounded to T as the stored y was, and simdgroup t runs the norm-gate
 // kernel's exact reduction for token t. The conv-input rows rollback slices are copied out as well.
-pub const K1S_FOLD_SOURCE = "threadgroup float ys[TL][DV];\n" ++ K1S_HEAD ++ "\n    if (lane == 0) ys[t][dv] = float(static_cast<T>(out));\n" ++ K1S_TAIL ++ "\n" ++ kernelSource("kernels/gdn/decode_k1s_fold_epilogue.metal");
+const K1S_FOLD_YS = "\n    if (lane == 0) ys[t][dv] = float(static_cast<T>(out));\n";
+const K1S_FOLD_EPILOGUE = kernelSource("kernels/gdn/decode_k1s_fold_epilogue.metal");
+pub const K1S_FOLD_SOURCE = "threadgroup float ys[TL][DV];\n" ++ K1S_HEAD ++ K1S_FOLD_YS ++ K1S_TAIL ++ "\n" ++ K1S_FOLD_EPILOGUE;
+
+const K1S_RECORD = kernelSource("kernels/gdn/decode_k1s_record.metal");
+const RECORD_AT = "for (int t = 0; t < TL; ++t) {\n  float kk[4], qq[4];";
+const CAPTURE_FROM = "    if (t + 1 < TL) {";
+const CAPTURE_TO = "  }\n}\nfor (int j = 0; j < R; ++j) {";
+pub const K1S_FOLD_RECORD_SOURCE = blk: {
+    @setEvalBranchQuota(1_000_000);
+    const at = std.mem.indexOf(u8, K1S_HEAD, RECORD_AT).?;
+    const from = std.mem.indexOf(u8, K1S_TAIL, CAPTURE_FROM).?;
+    const to = std.mem.indexOfPos(u8, K1S_TAIL, from, CAPTURE_TO).?;
+    break :blk std.fmt.comptimePrint("threadgroup float ys[TL][DV];\n{s}{s}\n{s}{s}{s}{s}\n{s}", .{
+        K1S_HEAD[0..at], K1S_RECORD, K1S_HEAD[at..], K1S_FOLD_YS, K1S_TAIL[0..from], K1S_TAIL[to..], K1S_FOLD_EPILOGUE,
+    });
+};
 
 // A draft tree runs in two launches, one simdgroup per job: K1P does each
 // row's conv/silu/q-k norm prework once per head (K1S's arithmetic), reading
@@ -501,35 +517,40 @@ pub fn replay(g: Geometry, state_in: mlx.mlx_array, pw: Prework, path: []const i
     return .{ .ssm_state = st_out, .conv_state = conv_out };
 }
 
-pub const RecurSeqFold = struct { gated: mlx.mlx_array, conv_state: mlx.mlx_array, ssm_state: mlx.mlx_array, state_seq: mlx.mlx_array, conv_input: mlx.mlx_array };
+pub const RecurSeqFold = struct { gated: mlx.mlx_array, conv_state: mlx.mlx_array, ssm_state: mlx.mlx_array, state_seq: mlx.mlx_array, conv_input: mlx.mlx_array, prework: Prework = .{} };
 
 const FOLD_NT: c_int = 1024; // one threadgroup per head, 4 dv rows per simdgroup
 pub var fold_nt_override: ?c_int = null; // test seam: 2048 exceeds every GPU's limit
 fn foldNt() c_int {
     return fold_nt_override orelse FOLD_NT;
 }
-var k1f_cache: ?mlx.mlx_fast_metal_kernel = null;
-var fold_cfgs: [FOLD_MAX_SEQ + 1]?mlx.mlx_fast_metal_kernel_config = @splat(null);
+var k1f_cache: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
+var fold_cfgs: [2][FOLD_MAX_SEQ + 1]?mlx.mlx_fast_metal_kernel_config = @splat(@splat(null));
 // Whether this GPU's pipeline runs each width's 1024-thread fold; null = not dispatched yet.
-var fold_ok: [FOLD_MAX_SEQ + 1]?bool = @splat(null);
+var fold_ok: [2][FOLD_MAX_SEQ + 1]?bool = @splat(@splat(null));
 const FoldKey = struct { k: CfgKey, swish: bool, nt: c_int };
 
 /// Did this GPU's pipeline refuse the fold at width `t_len`?
 pub fn foldDeclined(t_len: c_int) bool {
     if (t_len < 0 or t_len > FOLD_MAX_SEQ) return false;
-    return fold_ok[@intCast(t_len)] == false;
+    return fold_ok[0][@intCast(t_len)] == false;
 }
 var fold_cfg_key: ?FoldKey = null;
 
-fn buildFoldConfig(g: Geometry, t_len: c_int, dt: mlx.mlx_dtype, st: mlx.mlx_dtype, swish: bool) !mlx.mlx_fast_metal_kernel_config {
+fn buildFoldConfig(g: Geometry, t_len: c_int, dt: mlx.mlx_dtype, st: mlx.mlx_dtype, swish: bool, record: bool) !mlx.mlx_fast_metal_kernel_config {
     const c = 2 * g.hk * g.dk + g.hv * g.dv;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, t_len, g.hv * g.dv }, 3, dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, 3, c }, 3, dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, g.hv, g.dv, g.dk }, 4, st));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ t_len, 1, g.hv, g.dv, g.dk }, 5, st));
+    if (!record) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ t_len, 1, g.hv, g.dv, g.dk }, 5, st));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, 3 + t_len, c }, 3, dt));
+    if (record) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ t_len, g.hk, g.dk }, 3, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ t_len, g.hv, g.dv }, 3, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ t_len, g.hv, 2 }, 3, .float32));
+    }
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, g.hv * foldNt(), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, foldNt(), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
@@ -548,6 +569,14 @@ fn buildFoldConfig(g: Geometry, t_len: c_int, dt: mlx.mlx_dtype, st: mlx.mlx_dty
 /// concat. Null outside the kernel's geometry or dtypes (caller keeps the
 /// unfolded path). Draft trees take `recurTree` and `replay`.
 pub fn recurSeqFold(g: Geometry, t_len: c_int, in: Inputs, swish: bool, s: mlx.mlx_stream) !?RecurSeqFold {
+    return foldDispatch(g, t_len, in, swish, false, s);
+}
+
+pub fn recurSeqFoldRecord(g: Geometry, t_len: c_int, in: Inputs, swish: bool, s: mlx.mlx_stream) !?RecurSeqFold {
+    return foldDispatch(g, t_len, in, swish, true, s);
+}
+
+fn foldDispatch(g: Geometry, t_len: c_int, in: Inputs, swish: bool, record: bool, s: mlx.mlx_stream) !?RecurSeqFold {
     if (!mlx.streamIsGpu(s)) return null;
     if (t_len < 1 or t_len > FOLD_MAX_SEQ) return null;
     if (g.dk != 128 or g.dv != 128 or @rem(g.hv, g.hk) != 0) return null;
@@ -559,44 +588,53 @@ pub fn recurSeqFold(g: Geometry, t_len: c_int, in: Inputs, swish: bool, s: mlx.m
     const st = mlx.mlx_array_dtype(in.ssm_state);
     if (st != dt and st != .float32) return null;
     if (!inputsFit(g, t_len, in, true)) return null;
-    if (k1f_cache == null) k1f_cache = try makeKernel("msv_gdn_decode_recur_seq_fold", &.{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "z", "norm_w", "eps" }, &.{ "gated", "conv_out", "state_out", "state_seq", "conv_in" }, K1S_FOLD_SOURCE, HEADER);
+    const mode: usize = @intFromBool(record);
+    if (k1f_cache[mode] == null) k1f_cache[mode] = if (record)
+        try makeKernel("msv_gdn_decode_recur_seq_fold_record", &.{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "z", "norm_w", "eps" }, &.{ "gated", "conv_out", "state_out", "conv_in", "pk", "pv", "pg" }, K1S_FOLD_RECORD_SOURCE, HEADER)
+    else
+        try makeKernel("msv_gdn_decode_recur_seq_fold", &.{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "z", "norm_w", "eps" }, &.{ "gated", "conv_out", "state_out", "state_seq", "conv_in" }, K1S_FOLD_SOURCE, HEADER);
     const key = FoldKey{ .k = .{ .g = g, .dt = dt, .st = st }, .swish = swish, .nt = foldNt() };
     if (fold_cfg_key == null or !std.meta.eql(fold_cfg_key.?, key)) {
-        for (&fold_cfgs) |*slot| if (slot.*) |c| {
+        for (&fold_cfgs) |*row| for (row) |*slot| if (slot.*) |c| {
             _ = mlx.mlx_fast_metal_kernel_config_free(c);
             slot.* = null;
         };
-        fold_ok = @splat(null);
+        fold_ok = @splat(@splat(null));
         fold_cfg_key = key;
     }
     const idx: usize = @intCast(t_len);
-    if (fold_ok[idx] == false) return null;
-    if (fold_cfgs[idx] == null) fold_cfgs[idx] = try buildFoldConfig(g, t_len, dt, st, swish);
+    if (fold_ok[mode][idx] == false) return null;
+    if (fold_cfgs[mode][idx] == null) fold_cfgs[mode][idx] = try buildFoldConfig(g, t_len, dt, st, swish, record);
 
     const in1 = [_]mlx.mlx_array{ in.qkv, in.a, in.b, in.conv_state, in.ssm_state, in.conv_w, in.A_log, in.dt_bias, in.q_scale, in.k_scale, in.z, in.norm_w, in.eps };
     const v1 = mlx.mlx_vector_array_new_data(&in1, in1.len);
     defer _ = mlx.mlx_vector_array_free(v1);
     var o1 = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(o1);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&o1, k1f_cache.?, v1, fold_cfgs[idx].?, s));
-    var out: [5]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&o1, k1f_cache[mode].?, v1, fold_cfgs[mode][idx].?, s));
+    var out: [7]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+    const n_out: usize = if (record) 7 else 5;
     errdefer for (out) |a| {
         _ = mlx.mlx_array_free(a);
     };
-    for (&out, 0..) |*a, i| try mlx.check(mlx.mlx_vector_array_get(a, o1, i));
+    for (out[0..n_out], 0..) |*a, i| try mlx.check(mlx.mlx_vector_array_get(a, o1, i));
     // A pipeline's thread limit is per GPU and known only once MLX builds it (896 for this
     // kernel on some GPUs). The first dispatch per width evaluates here; a refusal is taken
     // off the latch and the caller keeps the unfolded chain. Any other error stays latched.
-    if (fold_ok[idx] == null and !mlx.errorPending()) {
+    if (fold_ok[mode][idx] == null and !mlx.errorPending()) {
         _ = mlx.mlx_eval(o1);
         if (mlx.takeErrorIf("maximum allowed threads per threadgroup")) {
-            fold_ok[idx] = false;
+            fold_ok[mode][idx] = false;
             log.info("[gdn-fold] declined at T={d}: this GPU's pipeline runs fewer than {d} threads per threadgroup\n", .{ t_len, foldNt() });
             for (out) |a| _ = mlx.mlx_array_free(a);
             return null;
         }
         // Only a clean eval says the pipeline runs; any other error stays latched and decides nothing.
-        if (!mlx.errorPending()) fold_ok[idx] = true;
+        if (!mlx.errorPending()) fold_ok[mode][idx] = true;
     }
+    if (record) {
+        return .{ .gated = out[0], .conv_state = out[1], .ssm_state = out[2], .state_seq = .{ .ctx = null }, .conv_input = out[3], .prework = .{ .k = out[4], .v = out[5], .gb = out[6] } };
+    }
+    for (out[5..]) |a| _ = mlx.mlx_array_free(a);
     return .{ .gated = out[0], .conv_state = out[1], .ssm_state = out[2], .state_seq = out[3], .conv_input = out[4] };
 }

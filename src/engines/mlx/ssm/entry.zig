@@ -378,6 +378,10 @@ pub fn ssmCommitTreePath(entry: *SSMCacheEntry, path: []const i32, conv_rows: [3
     }
 }
 
+pub fn ssmHasStateCapture(entry: *const SSMCacheEntry) bool {
+    return entry.spec_state_seq.ctx != null or (entry.spec_prework.k.ctx != null and entry.spec_state_in.ctx != null);
+}
+
 pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.mlx_stream) !void {
     // qwen4_exp per-request state beside the GDN pair. PLE layer: the conv
     // window + token history slice at 1+accepted (same shape as conv_state
@@ -437,7 +441,23 @@ pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: 
         }
     }
     const acc: c_int = @intCast(accepted);
-    if (entry.spec_state_seq.ctx != null) {
+    var replayed_conv = false;
+    if (entry.spec_state_seq.ctx == null and entry.spec_prework.k.ctx != null and entry.spec_state_in.ctx != null) {
+        if (accepted >= verify_len or verify_len > gdn_decode.MAX_SEQ) return error.SpecReplayUnsupported;
+        var path: [gdn_decode.MAX_SEQ]i32 = undefined;
+        for (path[0 .. accepted + 1], 0..) |*row, i| row.* = @intCast(i);
+        const sh = mlx.getShape(entry.spec_state_in);
+        const g = gdn_decode.Geometry{ .hk = mlx.getShape(entry.spec_prework.k)[1], .hv = sh[1], .dk = sh[3], .dv = sh[2] };
+        const conv_rows = [3]i32{ 1 + acc, 2 + acc, 3 + acc };
+        const c = (try gdn_decode.replay(g, entry.spec_state_in, entry.spec_prework, path[0 .. accepted + 1], entry.spec_conv_input, conv_rows, s)) orelse return error.SpecReplayUnsupported;
+        _ = mlx.mlx_array_free(entry.ssm_state);
+        entry.ssm_state = c.ssm_state;
+        patch_ssm = true;
+        _ = mlx.mlx_array_free(entry.conv_state);
+        entry.conv_state = c.conv_state;
+        patch_conv = true;
+        replayed_conv = true;
+    } else if (entry.spec_state_seq.ctx != null) {
         const seq_shape = mlx.getShape(entry.spec_state_seq); // [T, B, Hv, Dv, Dk]
 
         // ssm_state = spec_state_seq[accepted]  →  [B, Hv, Dv, Dk]
@@ -458,7 +478,7 @@ pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: 
     }
 
     // conv_state = spec_conv_input[:, (1+accepted) : (1+accepted)+(kernel-1), :]
-    if (entry.spec_conv_input.ctx != null) {
+    if (!replayed_conv and entry.spec_conv_input.ctx != null) {
         const ci_shape = mlx.getShape(entry.spec_conv_input); // [B, (k-1)+T, conv_dim]
         const t_len: c_int = @intCast(verify_len);
         const km1 = ci_shape[1] - t_len; // kernel - 1

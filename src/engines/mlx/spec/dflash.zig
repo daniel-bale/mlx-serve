@@ -1,5 +1,6 @@
 //! DFlash block-drafter rounds: verify, copy, plain/pipelined policy rounds, parked taps.
 const std = @import("std");
+const ssmHasStateCapture = @import("../ssm/entry.zig").ssmHasStateCapture;
 const DFLASH_GATE_WARMUP = @import("gates.zig").DFLASH_GATE_WARMUP;
 const mlx = @import("../../../mlx/ffi.zig");
 const transformer_mod = @import("../transformer.zig");
@@ -840,7 +841,7 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
             // re-point moe_seq_offset at the committed length.
             self.ctx.cache.step = kv_step_snap;
             if (self.ctx.ssm_entries) |entries| {
-                const gdn_captured = entries.len > 0 and entries[0].spec_state_seq.ctx != null;
+                const gdn_captured = entries.len > 0 and ssmHasStateCapture(&entries[0]);
                 if (!gdn_captured) return error.SpecRollbackUnavailable;
                 try self.rollbackSsmFromCapture(entries, accepted, 1 + m, s);
             }
@@ -852,7 +853,7 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
                 // capture at all — ask whether ANY layer recorded one.
                 var captured = false;
                 for (entries) |*e| {
-                    if (e.spec_conv_input.ctx != null or e.spec_state_seq.ctx != null) {
+                    if (e.spec_conv_input.ctx != null or ssmHasStateCapture(e)) {
                         captured = true;
                         break;
                     }

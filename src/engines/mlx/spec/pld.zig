@@ -1,5 +1,6 @@
 //! Prompt-lookup decoding (PLD) rounds.
 const std = @import("std");
+const ssmHasStateCapture = @import("../ssm/entry.zig").ssmHasStateCapture;
 const mlx = @import("../../../mlx/ffi.zig");
 const transformer_mod = @import("../transformer.zig");
 const log = @import("../../../sdk/util/log.zig");
@@ -443,7 +444,7 @@ pub fn nextPld(
         // proven restore + re-forward fallback below. Byte-identical either
         // way (pinned by tests/test_pld_equivalence.sh).
         const gdn_captured = if (self.ctx.ssm_entries) |entries|
-            entries.len > 0 and entries[0].spec_state_seq.ctx != null
+            entries.len > 0 and ssmHasStateCapture(&entries[0])
         else
             false;
 
