@@ -299,7 +299,7 @@ pub fn gateUpLaunch(
         if (ish.len != 2) return null;
         rows = ish[0];
         topk = ish[1];
-        if (rows < 1 or rows > 8 or topk < 1 or topk > 16) return null;
+        if (rows < 1 or rows > 64 or topk < 1 or topk > 16) return null;
         const xsh = mlx.getShape(x);
         if (xsh.len != 2 or xsh[0] != rows or xsh[1] != K) return null;
     }

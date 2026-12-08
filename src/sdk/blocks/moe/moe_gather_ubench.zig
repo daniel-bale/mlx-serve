@@ -11,6 +11,10 @@ const mlx = @import("../../../mlx/ffi.zig");
 const down_reduce = @import("down_reduce.zig");
 const gather_qmv = @import("gather_qmv.zig");
 const gather_qmv_rows = @import("gather_qmv_rows.zig");
+const grouped_qmv = @import("grouped_qmv.zig");
+const attn256MaxDiff = @import("../attention/attn256.zig").attn256MaxDiff;
+const gatherExpertMm = @import("experts.zig").gatherExpertMm;
+const verify_kernels = @import("verify_kernels.zig");
 const io_util = @import("../../util/io_util.zig");
 
 const E: c_int = 512;
@@ -679,4 +683,491 @@ test "stream read peak: reduction over 2 GiB (MOE_UBENCH=1)" {
         bytes / 1073741824.0, med / 1e6, bytes / med, best / 1e6, bytes / best,
     });
     try std.testing.expect(!mlx.errorPending());
+}
+
+const Qwen4Arm = enum { rows_qmv, sorted, grouped };
+
+fn benchQwen4Pair(s: mlx.mlx_stream, x: mlx.mlx_array, inds: mlx.mlx_array, scores: mlx.mlx_array, gw: mlx.mlx_array, gsc: mlx.mlx_array, gbi: mlx.mlx_array, uw: mlx.mlx_array, usc: mlx.mlx_array, ubi: mlx.mlx_array, dw: mlx.mlx_array, dsc: mlx.mlx_array, dbi: mlx.mlx_array, bits: u32, arm: Qwen4Arm, qe: c_int, n_calls: usize) !void {
+    const sh = mlx.getShape(x);
+    const b = sh[0];
+    const d = sh[1];
+    const k = mlx.getShape(inds)[1];
+    const total_inds = b * k;
+    var prev: mlx.mlx_array = x;
+    var have = false;
+    defer if (have) {
+        _ = mlx.mlx_array_free(prev);
+    };
+    for (0..n_calls) |_| {
+        const cur = if (have) prev else x;
+        const s_zero = mlx.mlx_array_new_float(0.0);
+        defer _ = mlx.mlx_array_free(s_zero);
+        var b0 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b0);
+        try mlx.check(mlx.mlx_astype(&b0, s_zero, .bfloat16, s));
+        var mul0 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mul0);
+        try mlx.check(mlx.mlx_multiply(&mul0, cur, b0, s));
+        var xk = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xk);
+        try mlx.check(mlx.mlx_add(&xk, x, mul0, s));
+
+        var out: mlx.mlx_array = undefined;
+        switch (arm) {
+            .grouped => {
+                const g3 = (try grouped_qmv.moeGrouped(s, xk, inds, scores, gw, gsc, gbi, uw, usc, ubi, dw, dsc, dbi, bits, 64, .affine, bits, 64, .affine)) orelse return error.GroupedDeclined;
+                defer _ = mlx.mlx_array_free(g3);
+                out = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_reshape(&out, g3, &[_]c_int{ b, d }, 2, s));
+            },
+            .rows_qmv => {
+                const gu = (try gather_qmv_rows.gatherQmvGateUpRows(s, xk, gw, gsc, gbi, uw, usc, ubi, inds, bits, 64, .affine, null)) orelse return error.RowsGuDeclined;
+                defer _ = mlx.mlx_array_free(gu);
+                out = (try down_reduce.gatherQmvDownReduceRows(s, gu, dw, dsc, dbi, inds, scores, bits, 64, .affine)) orelse return error.RowsDnDeclined;
+            },
+            .sorted => {
+                var flat_inds = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(flat_inds);
+                try mlx.check(mlx.mlx_reshape(&flat_inds, inds, &.{total_inds}, 1, s));
+                const route_pack = try verify_kernels.moePrefillRoutePack(s, flat_inds, k, qe);
+                var inv_order = if (route_pack) |value| value.inverse else mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(inv_order);
+                var sorted_inds = if (route_pack) |value| value.sorted else mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(sorted_inds);
+                var lhs_idx = if (route_pack) |value| value.lhs else mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(lhs_idx);
+                if (route_pack == null) {
+                    var order = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(order);
+                    try mlx.check(mlx.mlx_argsort_axis(&order, flat_inds, 0, s));
+                    try mlx.check(mlx.mlx_argsort_axis(&inv_order, order, 0, s));
+                    try mlx.check(mlx.mlx_take_axis(&sorted_inds, flat_inds, order, 0, s));
+                    const k_arr = mlx.mlx_array_new_int(k);
+                    defer _ = mlx.mlx_array_free(k_arr);
+                    try mlx.check(mlx.mlx_floor_divide(&lhs_idx, order, k_arr, s));
+                }
+                var x_gathered = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(x_gathered);
+                try mlx.check(mlx.mlx_take_axis(&x_gathered, xk, lhs_idx, 0, s));
+                var x_rep = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(x_rep);
+                try mlx.check(mlx.mlx_reshape(&x_rep, x_gathered, &.{ total_inds, 1, d }, 3, s));
+                const no_idx = mlx.mlx_array{ .ctx = null };
+
+                var gate_3d = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(gate_3d);
+                try gatherExpertMm(&gate_3d, x_rep, gw, gsc, gbi, no_idx, sorted_inds, bits, 64, .affine, true, s);
+                var gate_out = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(gate_out);
+                try mlx.check(mlx.mlx_squeeze(&gate_out, gate_3d, s));
+
+                var up_3d = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(up_3d);
+                try gatherExpertMm(&up_3d, x_rep, uw, usc, ubi, no_idx, sorted_inds, bits, 64, .affine, true, s);
+                var up_out = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(up_out);
+                try mlx.check(mlx.mlx_squeeze(&up_out, up_3d, s));
+
+                var sg = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(sg);
+                try mlx.check(mlx.mlx_sigmoid(&sg, gate_out, s));
+                var silu = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(silu);
+                try mlx.check(mlx.mlx_multiply(&silu, gate_out, sg, s));
+                var act = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(act);
+                try mlx.check(mlx.mlx_multiply(&act, silu, up_out, s));
+
+                var act_exp = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(act_exp);
+                try mlx.check(mlx.mlx_expand_dims(&act_exp, act, -2, s));
+                var down_3d = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(down_3d);
+                try gatherExpertMm(&down_3d, act_exp, dw, dsc, dbi, no_idx, sorted_inds, bits, 64, .affine, true, s);
+                var down_sq = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(down_sq);
+                try mlx.check(mlx.mlx_squeeze(&down_sq, down_3d, s));
+
+                var scores_3d = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(scores_3d);
+                try mlx.check(mlx.mlx_reshape(&scores_3d, scores, &.{ b, 1, k }, 3, s));
+                if (try verify_kernels.moePrefillExpertReduce(s, down_sq, inv_order, scores_3d)) |sum_3d| {
+                    defer _ = mlx.mlx_array_free(sum_3d);
+                    out = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_reshape(&out, sum_3d, &.{ b, d }, 2, s));
+                } else {
+                    var down_unsorted = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(down_unsorted);
+                    try mlx.check(mlx.mlx_take_axis(&down_unsorted, down_sq, inv_order, 0, s));
+                    var down_bkd = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(down_bkd);
+                    try mlx.check(mlx.mlx_reshape(&down_bkd, down_unsorted, &.{ b, k, d }, 3, s));
+                    var scores_exp = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(scores_exp);
+                    try mlx.check(mlx.mlx_expand_dims(&scores_exp, scores, -1, s));
+                    var weighted = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(weighted);
+                    try mlx.check(mlx.mlx_multiply(&weighted, down_bkd, scores_exp, s));
+                    out = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_sum_axis(&out, weighted, -2, false, s));
+                }
+            },
+        }
+        if (have) _ = mlx.mlx_array_free(prev);
+        prev = out;
+        have = true;
+    }
+    try mlx.check(mlx.mlx_array_eval(prev));
+}
+
+test "moe grouped affine Qwen4: microbench (MOE_UBENCH=1)" {
+    if (env.get(.MOE_UBENCH) == null) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    gather_qmv.gqmv_gateup_override = true;
+    defer gather_qmv.gqmv_gateup_override = null;
+    down_reduce.downred_override = true;
+    defer down_reduce.downred_override = null;
+    gather_qmv_rows.moe_rows_fused_override = true;
+    defer gather_qmv_rows.moe_rows_fused_override = null;
+    grouped_qmv.setGroupedOverride(true);
+    defer grouped_qmv.setGroupedOverride(null);
+
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const qe: c_int = 256;
+    const qk: c_int = 8;
+    const qh: c_int = 2048;
+    const qi: c_int = 512;
+    const grps_h = @divExact(qh, 64);
+    const grps_i = @divExact(qi, 64);
+
+    var prng = std.Random.DefaultPrng.init(0x9408);
+    const rnd = prng.random();
+    const gsc = try randUniformBf16(rnd, &[_]c_int{ qe, qi, grps_h }, 0.01, 0.06, s);
+    defer _ = mlx.mlx_array_free(gsc);
+    const gbi = try randUniformBf16(rnd, &[_]c_int{ qe, qi, grps_h }, -0.5, 0.5, s);
+    defer _ = mlx.mlx_array_free(gbi);
+    const usc = try randUniformBf16(rnd, &[_]c_int{ qe, qi, grps_h }, 0.01, 0.06, s);
+    defer _ = mlx.mlx_array_free(usc);
+    const ubi = try randUniformBf16(rnd, &[_]c_int{ qe, qi, grps_h }, -0.5, 0.5, s);
+    defer _ = mlx.mlx_array_free(ubi);
+    const dsc = try randUniformBf16(rnd, &[_]c_int{ qe, qh, grps_i }, 0.01, 0.06, s);
+    defer _ = mlx.mlx_array_free(dsc);
+    const dbi = try randUniformBf16(rnd, &[_]c_int{ qe, qh, grps_i }, -0.5, 0.5, s);
+    defer _ = mlx.mlx_array_free(dbi);
+    try evalAll(&.{ gsc, gbi, usc, ubi, dsc, dbi });
+
+    for ([_]u32{ 4, 8 }) |bits| {
+        const words_h: c_int = @intCast(@divExact(@as(u32, @intCast(qh)) * bits, 32));
+        const words_i: c_int = @intCast(@divExact(@as(u32, @intCast(qi)) * bits, 32));
+        var key = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(key);
+        try mlx.check(mlx.mlx_random_key(&key, rnd.int(u64)));
+        var gw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gw);
+        try mlx.check(mlx.mlx_random_bits(&gw, &[_]c_int{ qe, qi, words_h }, 3, 4, key, s));
+        var uw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(uw);
+        try mlx.check(mlx.mlx_random_bits(&uw, &[_]c_int{ qe, qi, words_h }, 3, 4, key, s));
+        var dw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dw);
+        try mlx.check(mlx.mlx_random_bits(&dw, &[_]c_int{ qe, qh, words_i }, 3, 4, key, s));
+        try evalAll(&.{ gw, uw, dw });
+
+        std.debug.print("\n[grouped-ubench] Qwen4 E={d} topk={d} H={d} I={d} {d}-bit g64\n", .{ qe, qk, qh, qi, bits });
+        for ([_]c_int{ 2, 4, 8, 9, 12, 16, 32, 64 }) |b| {
+            const x = try randUniformBf16(rnd, &.{ b, qh }, -1.0, 1.0, s);
+            defer _ = mlx.mlx_array_free(x);
+            const scores = try randUniformBf16(rnd, &.{ b, qk }, 0.05, 0.3, s);
+            defer _ = mlx.mlx_array_free(scores);
+            const h_inds = try std.testing.allocator.alloc(u32, @intCast(b * qk));
+            defer std.testing.allocator.free(h_inds);
+            for (h_inds) |*v| v.* = rnd.uintLessThan(u32, qe);
+            var seen: [256]bool = @splat(false);
+            var uniq: usize = 0;
+            for (h_inds) |e_id| if (!seen[e_id]) {
+                seen[e_id] = true;
+                uniq += 1;
+            };
+            const inds = mlx.mlx_array_new_data(h_inds.ptr, &.{ b, qk }, 2, .uint32);
+            defer _ = mlx.mlx_array_free(inds);
+            try evalAll(&.{ x, scores, inds });
+
+            const row_bytes_gu = @as(f64, @floatFromInt(words_h)) * 4.0 + @as(f64, @floatFromInt(grps_h)) * 4.0;
+            const row_bytes_dn = @as(f64, @floatFromInt(words_i)) * 4.0 + @as(f64, @floatFromInt(grps_i)) * 4.0;
+            const expert_bytes: f64 = @as(f64, @floatFromInt(uniq)) * (@as(f64, qi) * 2.0 * row_bytes_gu + @as(f64, qh) * row_bytes_dn);
+            for ([_]Qwen4Arm{ .rows_qmv, .sorted, .grouped }) |arm| {
+                var small: [BATCHES]u64 = undefined;
+                var large: [BATCHES]u64 = undefined;
+                for ([_]usize{ CALLS_SMALL, MAX_CALLS }, [_]*[BATCHES]u64{ &small, &large }) |nc, dst| {
+                    for (0..WARM + BATCHES) |it| {
+                        var sw = io_util.Stopwatch.init(io);
+                        try benchQwen4Pair(s, x, inds, scores, gw, gsc, gbi, uw, usc, ubi, dw, dsc, dbi, bits, arm, qe, nc);
+                        if (it >= WARM) dst[it - WARM] = sw.read();
+                    }
+                    std.mem.sort(u64, dst, {}, std.sort.asc(u64));
+                }
+                const span: f64 = @floatFromInt(MAX_CALLS - CALLS_SMALL);
+                const med_us = (@as(f64, @floatFromInt(large[BATCHES / 2])) - @as(f64, @floatFromInt(small[BATCHES / 2]))) / span / 1000.0;
+                const min_us = (@as(f64, @floatFromInt(large[0])) - @as(f64, @floatFromInt(small[0]))) / span / 1000.0;
+                std.debug.print("[grouped-ubench] {d}b B={d:2} uniq={d:3}/{d:3} {s:<10} med={d:6.1} us ({d:5.1} ms x40) min={d:6.1} us | {d:5.0} GB/s med\n", .{
+                    bits, b, uniq, b * qk, @tagName(arm), med_us, med_us * 40.0 / 1000.0, min_us, expert_bytes / (med_us * 1e3),
+                });
+            }
+        }
+    }
+}
+
+const trial_layers: usize = 40;
+const trial_reps = 30;
+const trial_bits: u32 = 8;
+const trial_experts: c_int = 256;
+const trial_topk: c_int = 8;
+const trial_hidden: c_int = 2048;
+const trial_inter: c_int = 512;
+
+const TrialBank = struct {
+    gw: mlx.mlx_array,
+    gsc: mlx.mlx_array,
+    gbi: mlx.mlx_array,
+    uw: mlx.mlx_array,
+    usc: mlx.mlx_array,
+    ubi: mlx.mlx_array,
+    dw: mlx.mlx_array,
+    dsc: mlx.mlx_array,
+    dbi: mlx.mlx_array,
+
+    fn init(rnd: std.Random, s: mlx.mlx_stream) !TrialBank {
+        const grps_h = @divExact(trial_hidden, 64);
+        const grps_i = @divExact(trial_inter, 64);
+        const words_h: c_int = @intCast(@divExact(@as(u32, @intCast(trial_hidden)) * trial_bits, 32));
+        const words_i: c_int = @intCast(@divExact(@as(u32, @intCast(trial_inter)) * trial_bits, 32));
+        var key = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(key);
+        try mlx.check(mlx.mlx_random_key(&key, rnd.int(u64)));
+        var b: TrialBank = undefined;
+        b.gw = mlx.mlx_array_new();
+        b.uw = mlx.mlx_array_new();
+        b.dw = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_bits(&b.gw, &[_]c_int{ trial_experts, trial_inter, words_h }, 3, 4, key, s));
+        try mlx.check(mlx.mlx_random_bits(&b.uw, &[_]c_int{ trial_experts, trial_inter, words_h }, 3, 4, key, s));
+        try mlx.check(mlx.mlx_random_bits(&b.dw, &[_]c_int{ trial_experts, trial_hidden, words_i }, 3, 4, key, s));
+        b.gsc = try randUniformBf16(rnd, &[_]c_int{ trial_experts, trial_inter, grps_h }, 0.01, 0.06, s);
+        b.gbi = try randUniformBf16(rnd, &[_]c_int{ trial_experts, trial_inter, grps_h }, -0.5, 0.5, s);
+        b.usc = try randUniformBf16(rnd, &[_]c_int{ trial_experts, trial_inter, grps_h }, 0.01, 0.06, s);
+        b.ubi = try randUniformBf16(rnd, &[_]c_int{ trial_experts, trial_inter, grps_h }, -0.5, 0.5, s);
+        b.dsc = try randUniformBf16(rnd, &[_]c_int{ trial_experts, trial_hidden, grps_i }, 0.01, 0.06, s);
+        b.dbi = try randUniformBf16(rnd, &[_]c_int{ trial_experts, trial_hidden, grps_i }, -0.5, 0.5, s);
+        try evalAll(&.{ b.gw, b.uw, b.dw, b.gsc, b.gbi, b.usc, b.ubi, b.dsc, b.dbi });
+        return b;
+    }
+
+    fn deinit(b: TrialBank) void {
+        inline for (.{ b.gw, b.uw, b.dw, b.gsc, b.gbi, b.usc, b.ubi, b.dsc, b.dbi }) |a| _ = mlx.mlx_array_free(a);
+    }
+};
+
+const TrialArm = enum { rows, grouped };
+
+fn trialLayer(s: mlx.mlx_stream, arm: TrialArm, bank: TrialBank, x: mlx.mlx_array, inds: mlx.mlx_array, scores: mlx.mlx_array) !mlx.mlx_array {
+    const rows = mlx.getShape(x)[0];
+    switch (arm) {
+        .grouped => {
+            const g3 = (try grouped_qmv.moeGrouped(s, x, inds, scores, bank.gw, bank.gsc, bank.gbi, bank.uw, bank.usc, bank.ubi, bank.dw, bank.dsc, bank.dbi, trial_bits, 64, .affine, trial_bits, 64, .affine)) orelse return error.GroupedDeclined;
+            defer _ = mlx.mlx_array_free(g3);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_reshape(&out, g3, &[_]c_int{ rows, trial_hidden }, 2, s));
+            return out;
+        },
+        .rows => {
+            const gu = (try gather_qmv_rows.gatherQmvGateUpRows(s, x, bank.gw, bank.gsc, bank.gbi, bank.uw, bank.usc, bank.ubi, inds, trial_bits, 64, .affine, null)) orelse return error.RowsGuDeclined;
+            defer _ = mlx.mlx_array_free(gu);
+            return (try down_reduce.gatherQmvDownReduceRows(s, gu, bank.dw, bank.dsc, bank.dbi, inds, scores, trial_bits, 64, .affine)) orelse error.RowsDnDeclined;
+        },
+    }
+}
+
+/// `n` dependent layers, layer `l` reading bank `l % banks.len` and route table `l % tables.len`.
+fn trialPass(s: mlx.mlx_stream, arm: TrialArm, banks: []const TrialBank, tables: []const mlx.mlx_array, x: mlx.mlx_array, scores: mlx.mlx_array, n: usize) !void {
+    var prev = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(prev);
+    var have = false;
+    const zero_f = mlx.mlx_array_new_float(0.0);
+    defer _ = mlx.mlx_array_free(zero_f);
+    var zero = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(zero);
+    try mlx.check(mlx.mlx_astype(&zero, zero_f, .bfloat16, s));
+    for (0..n) |l| {
+        var xk = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xk);
+        if (have) {
+            var dep = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(dep);
+            try mlx.check(mlx.mlx_multiply(&dep, prev, zero, s));
+            try mlx.check(mlx.mlx_add(&xk, x, dep, s));
+        } else try mlx.check(mlx.mlx_copy(&xk, x, s));
+        const out = try trialLayer(s, arm, banks[l % banks.len], xk, tables[l % tables.len], scores);
+        if (have) _ = mlx.mlx_array_free(prev);
+        prev = out;
+        have = true;
+    }
+    try mlx.check(mlx.mlx_array_eval(prev));
+    have = false;
+}
+
+fn medianU64(v: []u64) u64 {
+    std.mem.sort(u64, v, {}, std.sort.asc(u64));
+    return v[v.len / 2];
+}
+
+fn trialTables(gpa: std.mem.Allocator, rnd: std.Random, rows: usize, count: usize) ![]u32 {
+    const out = try gpa.alloc(u32, count * rows * @as(usize, @intCast(trial_topk)));
+    for (0..count * rows) |r| {
+        var picked: [8]u32 = undefined;
+        var n: usize = 0;
+        while (n < 8) {
+            const e = rnd.uintLessThan(u32, @intCast(trial_experts));
+            if (std.mem.indexOfScalar(u32, picked[0..n], e) != null) continue;
+            picked[n] = e;
+            n += 1;
+        }
+        @memcpy(out[r * 8 ..][0..8], &picked);
+    }
+    return out;
+}
+
+fn readRouteFile(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, rows: usize) !?[]u32 {
+    const path = try std.fmt.allocPrint(gpa, "{s}/s{d}.u32", .{ dir, rows });
+    defer gpa.free(path);
+    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer f.close(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = f.reader(io, &buffer);
+    const bytes = try reader.interface.allocRemaining(gpa, .limited(1 << 30));
+    defer gpa.free(bytes);
+    const per_table = rows * @as(usize, @intCast(trial_topk)) * 4;
+    const tables = bytes.len / per_table;
+    if (tables == 0) return error.RouteFileTooShort;
+    const out = try gpa.alloc(u32, tables * rows * 8);
+    @memcpy(std.mem.sliceAsBytes(out), bytes[0 .. tables * per_table]);
+    for (out) |e| if (e >= @as(u32, @intCast(trial_experts))) return error.RouteIndexOutOfRange;
+    return out;
+}
+
+fn trialDistinctMean(tables: []const u32, rows: usize) f64 {
+    const per = rows * 8;
+    const n = tables.len / per;
+    var total: usize = 0;
+    for (0..n) |t| {
+        var seen: [256]bool = @splat(false);
+        for (tables[t * per ..][0..per]) |e| {
+            if (!seen[e]) total += 1;
+            seen[e] = true;
+        }
+    }
+    return @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(n));
+}
+
+test "moe verify rows vs grouped on route tables: trial (MOE_UBENCH=1, MOE_ROUTES_DIR)" {
+    if (env.get(.MOE_UBENCH) == null) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    gather_qmv.gqmv_gateup_override = true;
+    defer gather_qmv.gqmv_gateup_override = null;
+    down_reduce.downred_override = true;
+    defer down_reduce.downred_override = null;
+    gather_qmv_rows.moe_rows_fused_override = true;
+    defer gather_qmv_rows.moe_rows_fused_override = null;
+    grouped_qmv.setGroupedOverride(true);
+    defer grouped_qmv.setGroupedOverride(null);
+
+    const gpa = std.testing.allocator;
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const routes_dir: ?[]const u8 = if (env.get(.MOE_ROUTES_DIR)) |p| std.mem.span(p) else null;
+    const nbanks = @max(1, env.int(.MOE_ROUTE_BANKS, usize, 4));
+
+    var prng = std.Random.DefaultPrng.init(0x7A11);
+    const rnd = prng.random();
+    const banks = try gpa.alloc(TrialBank, nbanks);
+    defer gpa.free(banks);
+    for (banks, 0..) |*b, i| {
+        errdefer for (banks[0..i]) |p| p.deinit();
+        b.* = try TrialBank.init(rnd, s);
+    }
+    defer for (banks) |b| b.deinit();
+
+    std.debug.print("\n[route-trial] Qwen4 E={d} topk={d} H={d} I={d} {d}-bit g64, {d} layers over {d} banks ({d:.2} GiB)\n", .{
+        trial_experts,                          trial_topk, trial_hidden, trial_inter, trial_bits, trial_layers, nbanks,
+        @as(f64, @floatFromInt(nbanks)) * 0.84,
+    });
+
+    for ([_]usize{ 2, 3, 4, 5, 6, 7, 8 }) |rows| {
+        const real = if (routes_dir) |d| try readRouteFile(io, gpa, d, rows) else null;
+        defer if (real) |r| gpa.free(r);
+        const control = try trialTables(gpa, rnd, rows, trial_layers);
+        defer gpa.free(control);
+        const sources = [_]struct { name: []const u8, data: ?[]const u32 }{
+            .{ .name = "real", .data = real },
+            .{ .name = "random", .data = control },
+        };
+        const x = try randUniformBf16(rnd, &.{ @as(c_int, @intCast(rows)), trial_hidden }, -1.0, 1.0, s);
+        defer _ = mlx.mlx_array_free(x);
+        const scores = try randUniformBf16(rnd, &.{ @as(c_int, @intCast(rows)), trial_topk }, 0.05, 0.3, s);
+        defer _ = mlx.mlx_array_free(scores);
+        try evalAll(&.{ x, scores });
+
+        for (sources) |src| {
+            const data = src.data orelse {
+                std.debug.print("[route-trial] S={d} {s}: no route file\n", .{ rows, src.name });
+                continue;
+            };
+            const per = rows * 8;
+            const count = data.len / per;
+            const arrs = try gpa.alloc(mlx.mlx_array, count);
+            defer gpa.free(arrs);
+            for (arrs, 0..) |*a, t| a.* = mlx.mlx_array_new_data(data[t * per ..].ptr, &[_]c_int{ @intCast(rows), trial_topk }, 2, .uint32);
+            defer for (arrs) |a| {
+                _ = mlx.mlx_array_free(a);
+            };
+            try evalAll(arrs);
+
+            var worst: f32 = 0;
+            var scale: f32 = 0;
+            for (0..@min(count, trial_layers)) |t| {
+                const a = try trialLayer(s, .rows, banks[t % nbanks], x, arrs[t], scores);
+                defer _ = mlx.mlx_array_free(a);
+                const g = try trialLayer(s, .grouped, banks[t % nbanks], x, arrs[t], scores);
+                defer _ = mlx.mlx_array_free(g);
+                worst = @max(worst, try attn256MaxDiff(a, g, s));
+                const zero_s = mlx.mlx_array_new_float(0.0);
+                defer _ = mlx.mlx_array_free(zero_s);
+                var zero_arr = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(zero_arr);
+                try mlx.check(mlx.mlx_multiply(&zero_arr, a, zero_s, s));
+                scale = @max(scale, try attn256MaxDiff(a, zero_arr, s));
+            }
+
+            var marginal: [2][trial_reps]u64 = undefined;
+            for (0..3 + trial_reps) |rep| {
+                const order: [2]TrialArm = if (rep % 2 == 0) .{ .rows, .grouped } else .{ .grouped, .rows };
+                for (order) |arm| {
+                    var times: [2]u64 = undefined;
+                    for ([_]usize{ 10, trial_layers }, 0..) |n, i| {
+                        var sw = io_util.Stopwatch.init(io);
+                        try trialPass(s, arm, banks, arrs, x, scores, n);
+                        times[i] = sw.read();
+                    }
+                    if (rep >= 3) marginal[@backingInt(arm)][rep - 3] = (times[1] -| times[0]) / (trial_layers - 10);
+                }
+            }
+            const rows_ns = medianU64(&marginal[0]);
+            const grouped_ns = medianU64(&marginal[1]);
+            std.debug.print("[route-trial] S={d} {s:<6} tables={d:4} distinct={d:5.1}/{d:2} rows={d:6.1} us grouped={d:6.1} us grouped/rows={d:.3} maxdiff={d:.4} (out max {d:.2})\n", .{
+                rows,                                      src.name,                                     count,                                                                  trialDistinctMean(data, rows), per,
+                @as(f64, @floatFromInt(rows_ns)) / 1000.0, @as(f64, @floatFromInt(grouped_ns)) / 1000.0, @as(f64, @floatFromInt(grouped_ns)) / @as(f64, @floatFromInt(rows_ns)), worst,                         scale,
+            });
+            try std.testing.expect(worst <= 0.05 * scale);
+        }
+    }
 }

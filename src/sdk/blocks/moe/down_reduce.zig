@@ -208,7 +208,7 @@ fn downReduceLaunch(
         if (ish.len != 2 or ssh.len != 2 or ssh[0] != ish[0] or ssh[1] != ish[1]) return null;
         nrows = ish[0];
         topk = ish[1];
-        if (nrows < 1 or nrows > 8) return null;
+        if (nrows < 1 or nrows > 64) return null;
     }
     if (topk <= 0 or topk > 32) return null;
     const xsh = mlx.getShape(x);

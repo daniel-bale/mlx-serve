@@ -334,7 +334,7 @@ const Gather = struct {
             .qmv, .gateup, .gateup_rows => {
                 if (shape.n % 8 != 0) return null;
                 const z: c_int = @intCast(if (self.kind == .gateup_rows) shape.rows * TOPK else shape.rows);
-                if (self.kind == .gateup_rows and shape.rows > 8) return null;
+                if (self.kind == .gateup_rows and shape.rows > 64) return null;
                 if (self.kind != .gateup_rows and shape.rows > self.ne) return null;
                 g = .{ .grid = .{ 32, n, z }, .tg = .{ 32, 8, 1 } };
                 if (self.kind == .gateup_rows) g.out(&.{ @intCast(shape.rows), @intCast(TOPK), n }, self.dt) else g.out(&.{ z, n }, self.dt);
@@ -358,7 +358,7 @@ const Gather = struct {
                 const topk: c_int = @intCast(if (self.kind == .down) shape.rows else TOPK);
                 if (shape.n % rows != 0 or k >= 2048 or topk > 32) return null;
                 if (self.kind == .down and shape.rows > self.ne) return null;
-                if (self.kind == .down_rows and shape.rows > 8) return null;
+                if (self.kind == .down_rows and shape.rows > 64) return null;
                 const tiles: c_int = @intCast(shape.n / rows);
                 g = .{ .grid = .{ tiles * topk * 32, if (self.kind == .down_rows) @intCast(shape.rows) else 1, 1 }, .tg = .{ topk * 32, 1, 1 } };
                 if (self.kind == .down_rows) g.out(&.{ @intCast(shape.rows), n }, self.dt) else g.out(&.{n}, self.dt);
@@ -662,7 +662,7 @@ const Gather = struct {
         const x = self.args[0];
         const inds = self.indsArg();
         const rows: usize = if (self.rowsKind()) self.shape.rows else 1;
-        var outs: [8]mlx.mlx_array = undefined;
+        var outs: [64]mlx.mlx_array = undefined;
         self.base_bytes.clearRetainingCapacity();
         for (0..rows) |r| {
             const ri: c_int = @intCast(r);
@@ -2786,6 +2786,7 @@ pub fn register(set: *kc.Set) !void {
     try registerVerify(set);
     try registerNax(set);
     try registerStream(set);
+    try @import("contract_grouped.zig").register(set);
 }
 
 fn registerGathers(set: *kc.Set) !void {
@@ -2840,8 +2841,8 @@ fn registerGathers(set: *kc.Set) !void {
         g.limit = LIMIT;
         try add(set, g, "gather_qmv_gateup bf16 (4-bit g64, limit 10)", up_served, clamp_chain, null);
     }
-    // The batched decode tick: 2..8 rows of top-k 8.
-    const rows_served: []const Shape = &.{ .{ .rows = 4, .n = 256, .k = 2048 }, .{ .rows = 8, .n = 128, .k = 1024 } };
+    // The batched decode tick: 2..64 rows of top-k 8.
+    const rows_served: []const Shape = &.{ .{ .rows = 4, .n = 256, .k = 2048 }, .{ .rows = 8, .n = 128, .k = 1024 }, .{ .rows = 64, .n = 64, .k = 512 } };
     const per_row = "gather_qmv gate and up per row -> sigmoid -> multiply -> multiply";
     try add(set, .init(a, .gateup_rows, .affine, 4, 64), "gather_qmv_gateup_rows bf16 (4-bit g64)", rows_served, per_row, null);
     try add(set, .init(a, .gateup_rows, .affine, 3, 64), "gather_qmv_gateup_rows bf16 (3-bit g64)", rows_served, per_row, null);
@@ -2879,27 +2880,27 @@ fn registerGathers(set: *kc.Set) !void {
             try add(set, g, std.fmt.comptimePrint("down_reduce bf16 ({s}, {d} lanes)", .{ f[2], lpr }), down_served, null, null);
             g = Gather.init(a, .down_rows, f[0], 4, f[1]);
             g.lpr = lpr;
-            try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 ({s}, {d} lanes)", .{ f[2], lpr }), &.{.{ .rows = 4, .n = 1024, .k = 512 }}, "down_reduce per row", null);
+            try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 ({s}, {d} lanes)", .{ f[2], lpr }), &.{ .{ .rows = 4, .n = 1024, .k = 512 }, .{ .rows = 64, .n = 64, .k = 512 } }, "down_reduce per row", null);
         }
         g = Gather.init(a, .down_rows, .affine, 4, 64);
         g.lpr = lpr;
-        try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 (4-bit g64, {d} lanes)", .{lpr}), &.{ .{ .rows = 4, .n = 1024, .k = 512 }, .{ .rows = 8, .n = 256, .k = 768 } }, "down_reduce per row", null);
+        try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 (4-bit g64, {d} lanes)", .{lpr}), &.{ .{ .rows = 4, .n = 1024, .k = 512 }, .{ .rows = 8, .n = 256, .k = 768 }, .{ .rows = 64, .n = 64, .k = 512 } }, "down_reduce per row", null);
         // GGUF Q5_1 down banks load as 5-bit g32 (sdk/quant/gguf/affine.zig).
         g = Gather.init(a, .down, .affine, 5, 32);
         g.lpr = lpr;
         try add(set, g, std.fmt.comptimePrint("down_reduce bf16 (5-bit g32, {d} lanes)", .{lpr}), down_served, null, null);
         g = Gather.init(a, .down_rows, .affine, 5, 32);
         g.lpr = lpr;
-        try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 (5-bit g32, {d} lanes)", .{lpr}), &.{.{ .rows = 4, .n = 1024, .k = 512 }}, "down_reduce per row", null);
+        try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 (5-bit g32, {d} lanes)", .{lpr}), &.{ .{ .rows = 4, .n = 1024, .k = 512 }, .{ .rows = 64, .n = 64, .k = 512 } }, "down_reduce per row", null);
         g = Gather.init(a, .down_rows, .affine, 6, 64);
         g.lpr = lpr;
-        try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 (6-bit g64, {d} lanes)", .{lpr}), &.{.{ .rows = 4, .n = 1024, .k = 512 }}, "down_reduce per row", null);
+        try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 (6-bit g64, {d} lanes)", .{lpr}), &.{ .{ .rows = 4, .n = 1024, .k = 512 }, .{ .rows = 64, .n = 64, .k = 512 } }, "down_reduce per row", null);
         g = Gather.init(a, .down, .affine, 2, 64);
         g.lpr = lpr;
         try add(set, g, std.fmt.comptimePrint("down_reduce bf16 (2-bit g64, {d} lanes)", .{lpr}), down_served, null, null);
         g = Gather.init(a, .down_rows, .affine, 2, 64);
         g.lpr = lpr;
-        try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 (2-bit g64, {d} lanes)", .{lpr}), &.{.{ .rows = 4, .n = 1024, .k = 512 }}, "down_reduce per row", null);
+        try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 (2-bit g64, {d} lanes)", .{lpr}), &.{ .{ .rows = 4, .n = 1024, .k = 512 }, .{ .rows = 64, .n = 64, .k = 512 } }, "down_reduce per row", null);
     }
     {
         var g = Gather.init(a, .down, .affine, 8, 64);
@@ -3163,4 +3164,8 @@ test "kernel contract moe: NAX gather kernels pass gates 1-4" {
     try std.testing.expectEqual(@as(usize, 0), t.skipped);
     try std.testing.expectEqual(mine.items.len, t.passed);
     try std.testing.expectEqual(@as(usize, 0), t.problems());
+}
+
+test {
+    _ = @import("contract_grouped.zig");
 }
