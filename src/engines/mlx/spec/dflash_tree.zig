@@ -35,9 +35,12 @@ pub fn jointCopy() bool {
     return env.on(.MLX_SERVE_DFLASH_JOINT_COPY);
 }
 
-pub fn contextCopy(committed: []const u32, nodes: usize, joint: bool) ?[]const u32 {
-    const c = pld_index.backedCopy(committed, nodes, DFLASH_COPY_MATCH) orelse return null;
-    return if (joint or c.draft.len == nodes) c.draft else null;
+pub const CopyPlan = union(enum) { none, chain: []const u32, branch: []const u32 };
+
+pub fn planCopy(committed: []const u32, nodes: usize, joint: bool) CopyPlan {
+    const c = pld_index.backedCopy(committed, nodes, DFLASH_COPY_MATCH) orelse return .none;
+    if (c.draft.len == nodes) return .{ .chain = c.draft };
+    return if (joint) .{ .branch = c.draft } else .none;
 }
 
 fn neuralRows(t1: u32, tree: *const dflash_mod.DraftTree) joint_tree.Rows {
@@ -340,4 +343,16 @@ test "walkTree stops before EOS and leaves next_pending on the EOS token" {
     try testing.expectEqual(@as(u32, 0), accepted0);
     try testing.expectEqual(@as(u32, 0), path_rows[0]);
     try testing.expectEqual(@as(i32, 2), ids_root_eos[path_rows[accepted0]]);
+}
+
+test "a copy that fills the tree stays the round's chain with the joint round on or off, a shorter one is a branch only when on" {
+    var long: [60]u32 = undefined;
+    for (&long, 0..) |*t, i| t.* = @intCast(i % 30);
+    const full = planCopy(&long, 15, true);
+    try std.testing.expectEqual(@as(usize, 15), full.chain.len);
+    try std.testing.expectEqual(@as(usize, 15), planCopy(&long, 15, false).chain.len);
+    const short = planCopy(&long, 40, true);
+    try std.testing.expect(short == .branch and short.branch.len < 40);
+    try std.testing.expect(planCopy(&long, 40, false) == .none);
+    try std.testing.expect(planCopy(long[0..10], 15, true) == .none);
 }

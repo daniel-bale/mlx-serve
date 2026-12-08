@@ -912,9 +912,11 @@ fn jointArm(p: *Pair, copy_wins: bool, joint: bool, horizon: usize) !Arm {
             for (short[0 .. pos + 1], t[0 .. pos + 1]) |*d, v| d.* = @intCast(v);
             window = short[0 .. pos + 1];
         }
-        const selected = dflash_tree.contextCopy(window, NODES, joint);
-        try testing.expect(joint or selected == null);
-        const built = try dflash_tree.buildRows(a, &lat, @intCast(t[pos]), NODES, 1.0, null, selected orelse &.{});
+        const plan = dflash_tree.planCopy(window, NODES, joint);
+        try testing.expect(plan != .chain);
+        const selected: []const u32 = if (plan == .branch) plan.branch else &.{};
+        try testing.expect(joint or selected.len == 0);
+        const built = try dflash_tree.buildRows(a, &lat, @intCast(t[pos]), NODES, 1.0, null, selected);
         if (arm.passes == 0) {
             arm.displaced = built.displaced;
             arm.copy_row = built.joint_start != null;
@@ -979,9 +981,9 @@ test "qwen3_5 served: the budgeted builder displaces the lowest-ranked neural ro
     var t: [STREAM]i32 = @splat(0);
     t[0..4].* = .{ 5, 11, 22, 33 };
     loopWindow(&window, &t, true);
-    const copy = dflash_tree.contextCopy(&window, NODES, true).?;
+    const copy = dflash_tree.planCopy(&window, NODES, true).branch;
     try testing.expectEqualSlices(u32, &.{ 11, 22, 33, 5 }, copy);
-    try testing.expect(dflash_tree.contextCopy(&window, NODES, false) == null);
+    try testing.expect(dflash_tree.planCopy(&window, NODES, false) == .none);
 
     const off = try dflash_tree.buildRows(a, &lat, 5, NODES, 1.0, null, &.{});
     const one = try dflash_tree.buildRows(a, &lat, 5, NODES, 1.0, null, copy);
