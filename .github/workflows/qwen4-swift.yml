@@ -1,0 +1,26 @@
+name: Verify Qwen4 change with Swift suite
+on:
+  push:
+    branches: [verify/qwen4-swift]
+permissions:
+  contents: read
+jobs:
+  swift:
+    runs-on: macos-26
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - name: Prepare Metal
+        run: xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Prepare Swift dependencies
+        working-directory: app
+        run: |
+          swift package resolve
+          bash ../scripts/patch-swatex-font-lookup.sh
+      - name: Run Swift tests
+        run: bash app/test.sh
