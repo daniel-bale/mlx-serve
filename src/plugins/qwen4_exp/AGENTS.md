@@ -14,7 +14,7 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
   from the SDK/engine code it used with `copied_from` headers and cut to qwen4's arms; a layout an arm it dropped
   would read is refused at load (`trunk_load.unservedLayout`). It adopts the driver's map (`Resident.take`, no second
   load). Hooks: `forward_settle` (deferred PLE), `release_slot` (`ssmGroupDrop`, QSA marks), `meters` (`[qsa-arms]`);
-  `lm_head_mxfp8` arrives through `LoadCtx.settings_json`; int8 prefill is inert (Hadamard packs only). `--int8-moe` (opt-in, LOSSY, NAX) runs the sorted prefill's gate/up and down as int8-activation GEMMs on 8-bit g64 expert banks (`sdk/blocks/moe/gather_qmm_int8.zig`); gate/up then run unfused. Proofs:
+  `lm_head_mxfp8` arrives through `LoadCtx.settings_json`; int8 prefill is inert (Hadamard packs only). `--int8-moe` (opt-in, LOSSY, NAX) runs the sorted prefill's gate/up and down as int8-activation GEMMs on 8-bit g64 expert banks (`sdk/blocks/moe/gather_qmm_int8.zig`); gate/up then run unfused; `meters` also prints `[moe-int8]`, the layers each prefill chunk ran int8 gate/up and down. Proofs:
   `proof_test.zig` and `served_test.zig` replay tapes recorded from the legacy forward (`fixtures/*.tape`, frozen),
   `oracle_test.zig`; ModelOpt/combined-GDN/ternary arms have their own tests (fixture layouts the tapes lack).
 - P8 DEBT, `engines/mlx/plugin/intree.zig` (in-tree only, delete when the ABI carries these): the MTP head, group

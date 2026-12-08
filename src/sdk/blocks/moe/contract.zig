@@ -259,7 +259,7 @@ const Gather = struct {
     base_bytes: std.ArrayList(u8) = .empty,
 
     fn init(a: std.mem.Allocator, kind: Kind, f: Fmt, b: u32, g: usize) Gather {
-        const di: usize = @intFromEnum(dequantOf(f));
+        const di: usize = @backingInt(dequantOf(f));
         const l: *const metal.Launch = switch (kind) {
             .qmv => &qmv_launches[di][0],
             .gateup, .gateup_rows => &gateup_launches[di],
@@ -683,7 +683,7 @@ const Gather = struct {
                     list[len] = v;
                     len += 1;
                 }
-                try self.base.launch(&down_launches[@intFromEnum(dequantOf(self.fmt()))], solo.geometry(solo.shape).?, list[0..len]);
+                try self.base.launch(&down_launches[@backingInt(dequantOf(self.fmt()))], solo.geometry(solo.shape).?, list[0..len]);
                 try self.base_bytes.appendSlice(self.rig.a, self.base.outputBytes());
                 continue;
             }
@@ -2598,10 +2598,11 @@ const GqmmNax = struct {
             .mapped => try gqn.sortedGatherMapped(x[0], x[11], x[1], x[2], bias, ids, bits, group, self.mx(), true, s),
             .paired => if (self.weighted)
                 try gqn.sortedGateUpWeighted(x[0], x[11], x[1], x[2], bias, x[4], x[5], up_bias, ids, x[10], x[14], self.limit, bits, group, self.mx(), true, s)
-            else try gqn.sortedGateUpScaled(x[0], x[11], x[1], x[2], bias, x[4], x[5], up_bias, ids, x[10], self.limit, .{
-                .gate = if (self.escv[0].len > 0) x[12] else null,
-                .up = if (self.escv[1].len > 0) x[13] else null,
-            }, bits, group, self.mx(), true, s),
+            else
+                try gqn.sortedGateUpScaled(x[0], x[11], x[1], x[2], bias, x[4], x[5], up_bias, ids, x[10], self.limit, .{
+                    .gate = if (self.escv[0].len > 0) x[12] else null,
+                    .up = if (self.escv[1].len > 0) x[13] else null,
+                }, bits, group, self.mx(), true, s),
         } orelse return error.Declined;
         defer _ = mlx.mlx_array_free(y);
         return self.rig.bytesOf(&.{y});
@@ -2735,10 +2736,12 @@ const GqmmInt8 = struct {
             for (0..self.ne * shape.n) |r| {
                 const row = aff.codes[r * k ..][0..k];
                 for (row[0..half]) |*c| c.* = rng.intRangeAtMost(u8, 0, 15);
+                row[0] = 1;
                 for (0..half) |i| row[half + i] = row[(i + 1) % half];
             }
+            const words = try host.packAffine(a, aff.codes, self.ne * shape.n, k, aff.bits);
             a.free(aff.words);
-            aff.words = try host.packAffine(a, aff.codes, self.ne * shape.n, k, aff.bits);
+            aff.words = words;
         }
         self.ids = try a.alloc(f64, self.m);
         raggedIds(self.ids, self.ne);
@@ -2753,7 +2756,7 @@ const GqmmInt8 = struct {
             if (@mod(amp, 2) == 0) amp -= 1;
             for (0..rows) |r| for (0..k) |c| {
                 const sign: f64 = if (r % 2 == 0) 1 else -1;
-                self.xq[r * k + c] = if (c < k / 2) sign * amp else -sign * amp;
+                self.xq[r * k + c] = if (c == 0) 0 else if (c < k / 2) sign * amp else -sign * amp;
             };
             @memset(self.scale, 1);
         }
@@ -2827,6 +2830,20 @@ const GqmmInt8 = struct {
                 const i = r * n + j;
                 want[i] = if (acc) |ac| spec.sumIn(ac, order, terms) else host.sum(terms);
                 if (mag) |mg| mg[i] = host.allowance(int8SumErr(2 * kg, size));
+            }
+        }
+    }
+
+    fn expectResidual(self: *const GqmmInt8, want: []const f64) !void {
+        const k = self.shape.k;
+        for (0..self.m) |r| {
+            const e: usize = @intFromFloat(self.ids[r]);
+            const at: usize = if (self.mapped) @intFromFloat(self.rmap[r]) else r;
+            for (0..self.shape.n) |j| {
+                var dot: i64 = 0;
+                for (0..k) |i| dot += @as(i64, @intFromFloat(self.xq[at * k + i])) * @as(i64, self.bank.aff.codes[(e * self.shape.n + j) * k + i]);
+                try std.testing.expect(dot != 0);
+                try std.testing.expectEqual(@as(f64, @floatFromInt(dot)), want[r * self.shape.n + j]);
             }
         }
     }
@@ -3406,7 +3423,7 @@ test "kernel contract moe: the int8 gather serves the mandatory probe widths and
             shape = x;
         };
         shape.rows = @min(shape.rows, 4);
-        try std.testing.expect(try t.prepare(shape, .stress, 0xc0de));
+        try std.testing.expect(try t.prepare(shape, .stress, 0xc0de +% std.hash.Wyhash.hash(0, k.spec.name)));
         const n = t.count();
         const buf = try a.alloc(f64, 4 * n);
         defer a.free(buf);
@@ -3415,6 +3432,7 @@ test "kernel contract moe: the int8 gather serves the mandatory probe widths and
         const mag = buf[2 * n .. 3 * n];
         const allow = buf[3 * n ..];
         try t.reference(want, mag);
+        try t.expectResidual(want);
         for (allow, want) |*l, w| l.* = kc.spec.boundExact(k.spec, .bf16, w);
         var margin = [2]f64{ std.math.inf(f64), std.math.inf(f64) };
         for ([_]kc.spec.Order{ .sequential, .pairwise, .strided }) |o| {

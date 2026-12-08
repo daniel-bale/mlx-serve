@@ -769,3 +769,186 @@ test "qwen4_exp plugin: DFlash next_layer_mix capture fills every slot including
         try testing.expectEqual(@as(f32, 0.0), try relErr(.{ .ctx = a_drop.ctx }, .{ .ctx = a_keep.ctx }));
     }
 }
+
+const gqmm_int8 = @import("../../sdk/blocks/moe/gather_qmm_int8.zig");
+const verify_qmm_nax = @import("../../sdk/blocks/linear/verify_qmm_nax.zig");
+
+fn hostF32(a: Array) ![]f32 {
+    var f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f);
+    try mlx.check(mlx.mlx_astype(&f, a, .float32, mlx.gpuStream()));
+    try mlx.check(mlx.mlx_array_eval(f));
+    const out = try testing.allocator.alloc(f32, mlx.mlx_array_size(f));
+    @memcpy(out, mlx.mlx_array_data_float32(f).?[0..out.len]);
+    return out;
+}
+
+fn dequantHost(w: Array, sc: Array, bi: Array, bits: c_int, gs: c_int) ![]f32 {
+    var dq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dq);
+    try mlx.check(mlx.mlx_dequantize(&dq, w, sc, bi, mlx.mlx_optional_int.some(gs), mlx.mlx_optional_int.some(bits), "affine", .{}, mlx.mlx_optional_dtype.none(), mlx.gpuStream()));
+    return hostF32(dq);
+}
+
+const Bank8 = struct { w: Array, sc: Array, bi: Array };
+
+fn bank8(experts: c_int, n: c_int, k: c_int, seed: u64) !Bank8 {
+    const s = mlx.gpuStream();
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, seed));
+    var wf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wf);
+    try mlx.check(mlx.mlx_random_normal(&wf, &[_]c_int{ experts, n, k }, 3, .bfloat16, 0, 0.1, key, s));
+    var q = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(q);
+    try mlx.check(mlx.mlx_quantize(&q, wf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, s));
+    var b: Bank8 = .{ .w = mlx.mlx_array_new(), .sc = mlx.mlx_array_new(), .bi = mlx.mlx_array_new() };
+    try mlx.check(mlx.mlx_vector_array_get(&b.w, q, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&b.sc, q, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&b.bi, q, 2));
+    for ([_]Array{ b.w, b.sc, b.bi }) |a| try mlx.check(mlx.mlx_array_eval(a));
+    return b;
+}
+
+fn freeBank8(b: Bank8) void {
+    for ([_]Array{ b.w, b.sc, b.bi }) |a| _ = mlx.mlx_array_free(a);
+}
+
+fn routedReference(a: std.mem.Allocator, x: []const f32, inds: []const f32, scores: []const f32, gw: []const f32, uw: []const f32, dw: []const f32, gate_scale: ?[]const f32, tokens: usize, topk: usize, hidden: usize, inter: usize) ![]f64 {
+    const out = try a.alloc(f64, tokens * hidden);
+    @memset(out, 0);
+    const act = try a.alloc(f64, inter);
+    defer a.free(act);
+    for (0..tokens) |t| for (0..topk) |j| {
+        const e: usize = @intFromFloat(inds[t * topk + j]);
+        for (0..inter) |n| {
+            var g: f64 = 0;
+            var u: f64 = 0;
+            for (0..hidden) |d| {
+                g += @as(f64, x[t * hidden + d]) * gw[(e * inter + n) * hidden + d];
+                u += @as(f64, x[t * hidden + d]) * uw[(e * inter + n) * hidden + d];
+            }
+            if (gate_scale) |gs| g *= gs[e];
+            act[n] = g / (1 + @exp(-g)) * u;
+        }
+        for (0..hidden) |h| {
+            var y: f64 = 0;
+            for (0..inter) |n| y += act[n] * dw[(e * hidden + h) * inter + n];
+            out[t * hidden + h] += scores[t * topk + j] * y;
+        }
+    };
+    return out;
+}
+
+fn relRms(got: []const f32, want: []const f64) f64 {
+    var num: f64 = 0;
+    var den: f64 = 0;
+    for (got, want) |g, w| {
+        num += (g - w) * (g - w);
+        den += w * w;
+    }
+    return @sqrt(num / den);
+}
+
+const MoeControl = enum { supported, four_bit_banks, gate_scale };
+
+test "qwen4_exp int8 moe: every arm mode, bank layout and per-expert scale returns the independent weighted top-k sum" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const nax = verify_qmm_nax.verifyQmmNaxAvailable();
+    const hidden = 64;
+    const inter = 128;
+    const experts = 4;
+    const tokens = 512;
+    const modes = [_]gqmm_int8.Arms{ .{}, .{ .gate_up = true }, .{ .down = true }, .{ .gate_up = true, .down = true } };
+    for ([_]MoeControl{ .supported, .four_bit_banks, .gate_scale }) |control| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const t = try Twin.open(try fixture.filesWith(arena.allocator(), 77, .q4, .{ .gate_expert_scale = if (control == .gate_scale) 1.5 else null }));
+        defer t.close();
+        const mw = &t.xfm.moe_layers[0].mlp.moe;
+        const bound = mw.*;
+        defer mw.* = bound;
+        var swapped: [3]Bank8 = undefined;
+        var have: usize = 0;
+        defer for (swapped[0..have]) |b| freeBank8(b);
+        const bits: c_int = if (control == .four_bit_banks) 4 else 8;
+        const gs: c_int = if (control == .four_bit_banks) 32 else 64;
+        const n_inter: usize = if (control == .four_bit_banks) 32 else inter;
+        if (control != .four_bit_banks) {
+            for (&swapped, 0..) |*b, i| {
+                b.* = try bank8(experts, if (i == 2) hidden else inter, if (i == 2) inter else hidden, 0x7001 + i);
+                have += 1;
+            }
+            mw.switch_gate_w = swapped[0].w;
+            mw.switch_gate_s = swapped[0].sc;
+            mw.switch_gate_b = swapped[0].bi;
+            mw.switch_up_w = swapped[1].w;
+            mw.switch_up_s = swapped[1].sc;
+            mw.switch_up_b = swapped[1].bi;
+            mw.switch_down_w = swapped[2].w;
+            mw.switch_down_s = swapped[2].sc;
+            mw.switch_down_b = swapped[2].bi;
+        }
+        try testing.expectEqual(control == .gate_scale, mw.gate_expert_scale.ctx != null);
+
+        var prng = std.Random.DefaultPrng.init(0xA11CE);
+        const xf = try testing.allocator.alloc(f32, tokens * hidden);
+        defer testing.allocator.free(xf);
+        for (xf) |*v| v.* = prng.random().floatNorm(f32) * 0.5;
+        const x32 = mlx.mlx_array_new_data(xf.ptr, &[_]c_int{ 1, tokens, hidden }, 3, .float32);
+        defer _ = mlx.mlx_array_free(x32);
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, mlx.gpuStream()));
+        try mlx.check(mlx.mlx_array_eval(x));
+        const xh = try hostF32(x);
+        defer testing.allocator.free(xh);
+
+        const logits = try t.xfm.moeRouterLogits(x, mw);
+        defer _ = mlx.mlx_array_free(logits);
+        const routed = try t.xfm.computeMoeRouting(logits, null);
+        defer _ = mlx.mlx_array_free(routed.inds);
+        defer _ = mlx.mlx_array_free(routed.norm_scores);
+        const inds = try hostF32(routed.inds);
+        defer testing.allocator.free(inds);
+        const scores = try hostF32(routed.norm_scores);
+        defer testing.allocator.free(scores);
+        const topk = inds.len / tokens;
+
+        const gw = try dequantHost(mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, bits, gs);
+        defer testing.allocator.free(gw);
+        const uw = try dequantHost(mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, bits, gs);
+        defer testing.allocator.free(uw);
+        const dw = try dequantHost(mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, bits, gs);
+        defer testing.allocator.free(dw);
+        const gscale: ?[]f32 = if (control == .gate_scale) try hostF32(mw.gate_expert_scale) else null;
+        defer if (gscale) |g| testing.allocator.free(g);
+        const want = try routedReference(testing.allocator, xh, inds, scores, gw, uw, dw, gscale, tokens, topk, hidden, n_inter);
+        defer testing.allocator.free(want);
+
+        var off_out: []f32 = &.{};
+        defer testing.allocator.free(off_out);
+        for (modes) |arms| {
+            gqmm_int8.setArms(arms);
+            defer gqmm_int8.setArms(.{});
+            gqmm_int8.resetCounters();
+            const y = try t.xfm.moeMLP2WithRouter(x, x, mw, null, true);
+            defer _ = mlx.mlx_array_free(y);
+            const got = try hostF32(y);
+            defer if (arms.any()) testing.allocator.free(got);
+            const lossy = control != .four_bit_banks and nax and arms.any();
+            try testing.expect(relRms(got, want) < @as(f64, if (lossy) 0.05 else 0.03));
+            if (!arms.any()) {
+                off_out = got;
+                try testing.expectEqual(@as(u64, 0), gqmm_int8.servedCalls(.gate_up) + gqmm_int8.servedCalls(.down));
+                continue;
+            }
+            const gate_up_runs = nax and control == .supported and arms.gate_up;
+            const down_runs = nax and control != .four_bit_banks and arms.down;
+            try testing.expectEqual(@as(u64, @intFromBool(gate_up_runs)), gqmm_int8.servedCalls(.gate_up));
+            try testing.expectEqual(@as(u64, @intFromBool(down_runs)), gqmm_int8.servedCalls(.down));
+            if (!gate_up_runs and !down_runs) try testing.expectEqualSlices(f32, off_out, got);
+        }
+    }
+}

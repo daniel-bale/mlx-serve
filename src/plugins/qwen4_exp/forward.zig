@@ -620,10 +620,12 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         var pre2: HcRead = if (si.hc) try self.hcReadStandin(h, batch, seq_len) else try self.hcReadPending(&h, &lw.hc_mlp.?, batch, seq_len, &pending);
         defer pre2.deinit();
         try prof.lap(pre2.mixed, .hc_read);
+        self.int8_moe_arms = 0;
         const mlp_out = if (si.mlp) try standinRef(pre2.mixed) else switch (lw.mlp) {
             .moe => |*mw| if (self.dist_tp) |tp| try self.moeTensorParallel(tp, pre2.mixed, mw, li) else try self.moeMLP(pre2.mixed, mw),
             .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
         };
+        ctx.int8_moe.note(@intCast(offset), @intCast(seq_len), li, self.int8_moe_arms);
         defer _ = mlx.mlx_array_free(mlp_out);
         try prof.lap(mlp_out, .mlp);
         if (layer_idx == 0) if (Trunk.qwen4_trace) |tr| {

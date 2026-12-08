@@ -8,6 +8,7 @@ const abi = @import("../../abi/plugin.zig");
 const row_attn = @import("../../sdk/blocks/attention/row_attn.zig");
 const PlePending = @import("../../plugins/qwen4_exp/ple.zig").PlePending;
 const QsaArmCounts = @import("../../plugins/qwen4_exp/qsa/arms.zig").QsaArmCounts;
+const gqmm_int8 = @import("../../sdk/blocks/moe/gather_qmm_int8.zig");
 const KVCache = @import("kv/cache.zig").KVCache;
 const SSMCacheEntry = @import("ssm/entry.zig").SSMCacheEntry;
 const CheckpointSink = @import("kv/cache_ops.zig").CheckpointSink;
@@ -165,6 +166,7 @@ pub const ForwardCtx = struct {
     /// Scoped to the TRUNK: the qwen4 MTP head's forward builds its own ctx
     /// and its single QSA layer is not part of this tally.
     qsa_arms: QsaArmCounts = .{},
+    int8_moe: gqmm_int8.Trace = .{},
     /// Phase 2 (Plan ricky): when true, attention call sites consume the
     /// cache's quantized K/V triples directly via `kv_quant.quantAttention`
     /// instead of dequantizing through `DenseKVView`. Only effective when

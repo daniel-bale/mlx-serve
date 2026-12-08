@@ -8,6 +8,7 @@ const quant_abi = @import("../../abi/quant.zig");
 const sdk = @import("../../sdk/root.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
+const gqmm_int8 = @import("../../sdk/blocks/moe/gather_qmm_int8.zig");
 const model = @import("../../sdk/config/model.zig");
 const engine_cache_ops = @import("../../engines/mlx/kv/cache_ops.zig");
 const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
@@ -151,6 +152,7 @@ const OwnSlot = struct {
 const Rec = struct {
     pending: ?ple.PlePending = null,
     arms: QsaArmCounts = .{},
+    int8_moe: gqmm_int8.Trace = .{},
     ssm: ?[]SSMCacheEntry = null,
 };
 
@@ -163,7 +165,7 @@ pub const Model = struct {
     caps: abi.Caps,
     own: std.ArrayList(OwnSlot) = .empty,
     recs: std.AutoHashMapUnmanaged(u32, Rec) = .empty,
-    meter_buf: [192]u8 = undefined,
+    meter_buf: [1024]u8 = undefined,
 
     fn rec(m: *Model, id: u32) !*Rec {
         const g = try m.recs.getOrPut(gpa, id);
@@ -367,6 +369,7 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     defer {
         r.pending = ctx.ple_pending;
         r.arms.add(ctx.qsa_arms);
+        r.int8_moe.add(ctx.int8_moe);
     }
     try m.trunk.ssmGroupRelease(&ctx);
     const saved_dflash_bound = m.trunk.config.dflash_bound;
@@ -572,10 +575,16 @@ fn meters(mp: *anyopaque, slot: u32, out: *abi.Str) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
     out.* = .{};
     const r = m.recs.getPtr(slot) orelse return;
-    const c = r.arms.take() orelse return;
-    const arm = c.majority() orelse return;
-    const line = std.fmt.bufPrint(&m.meter_buf, "[qsa-arms] qsa={s} calls={d} mask={d} decode={d} verify={d} prefill={d}\n", .{ @tagName(arm), c.total(), c.mask, c.decode, c.verify, c.prefill }) catch return;
-    out.* = abi.Str.of(line);
+    var n: usize = 0;
+    if (r.arms.take()) |c| if (c.majority()) |arm| {
+        n = (std.fmt.bufPrint(&m.meter_buf, "[qsa-arms] qsa={s} calls={d} mask={d} decode={d} verify={d} prefill={d}\n", .{ @tagName(arm), c.total(), c.mask, c.decode, c.verify, c.prefill }) catch return).len;
+    };
+    if (r.int8_moe.take()) |t| {
+        n += t.line(m.meter_buf[n .. m.meter_buf.len - 1]).len;
+        m.meter_buf[n] = '\n';
+        n += 1;
+    }
+    if (n > 0) out.* = abi.Str.of(m.meter_buf[0..n]);
 }
 
 /// An n-gram table embedded in the shards is read from disk per lookup: never resident.

@@ -98,6 +98,7 @@ pub const Trunk = struct {
     cost_trace_active: bool = false,
     cost_attention: u8 = 0,
     cost_moe: u8 = 0,
+    int8_moe_arms: u8 = 0,
     verify_laps: VerifyLaps = .{},
     /// The joined `[1, sum(rows), V]` logits of the last grouped verify whose head ran once (released by the next).
     verify_joined_logits: mlx.mlx_array = .{ .ctx = null },
