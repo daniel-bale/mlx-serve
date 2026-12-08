@@ -2696,7 +2696,11 @@ const GqmmInt8 = struct {
     }
 
     fn routed(self: *const GqmmInt8, shape: Shape) usize {
-        return if (self.mapped) 4 * shape.rows else shape.rows;
+        return if (self.mapped) 4 * shape.rows else @max(shape.rows, 16);
+    }
+
+    fn xrows(self: *const GqmmInt8, shape: Shape) usize {
+        return if (self.mapped) shape.rows else self.routed(shape);
     }
 
     pub fn geometry(self: *const GqmmInt8, shape: Shape) ?metal.Geometry {
@@ -2710,7 +2714,6 @@ const GqmmInt8 = struct {
     }
 
     pub fn prepare(self: *GqmmInt8, shape: Shape, fill: spec.Fill, seed: u64) !bool {
-        if (!device_mod.naxAvailable()) return error.NaxOnly;
         if (self.geometry(shape) == null) return false;
         const a = self.rig.a;
         self.shape = shape;
@@ -2723,9 +2726,20 @@ const GqmmInt8 = struct {
         const stress = fill == .stress;
         const k = shape.k;
         const kg = k / 64;
-        const rows = shape.rows;
+        const rows = self.xrows(shape);
         self.m = self.routed(shape);
         try self.bank.fill(a, rng, self.ne * shape.n, k, .bfloat16, stress);
+        if (stress) {
+            const aff = &self.bank.aff;
+            const half = k / 2;
+            for (0..self.ne * shape.n) |r| {
+                const row = aff.codes[r * k ..][0..k];
+                for (row[0..half]) |*c| c.* = rng.intRangeAtMost(u8, 0, 15);
+                for (0..half) |i| row[half + i] = row[(i + 1) % half];
+            }
+            a.free(aff.words);
+            aff.words = try host.packAffine(a, aff.codes, self.ne * shape.n, k, aff.bits);
+        }
         self.ids = try a.alloc(f64, self.m);
         raggedIds(self.ids, self.ne);
         self.rmap = try a.alloc(f64, self.m);
@@ -2779,6 +2793,7 @@ const GqmmInt8 = struct {
     }
 
     pub fn run(self: *GqmmInt8) !void {
+        if (!device_mod.naxAvailable()) return error.NaxOnly;
         try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
     }
 
@@ -2825,7 +2840,7 @@ const GqmmInt8 = struct {
     }
 
     fn wrapper(self: *GqmmInt8) ![]const u8 {
-        const q = gqi.Quantized{ .vals = self.args[0], .scales = self.args[1], .rows = @intCast(self.shape.rows) };
+        const q = gqi.Quantized{ .vals = self.args[0], .scales = self.args[1], .rows = @intCast(self.xrows(self.shape)) };
         const ids = self.rig.ins.items[0].view;
         const bank = gqi.Bank{ .w = self.args[2], .sc = self.args[3], .bi = self.args[4] };
         const y = (try gqi.sortedGather(q, if (self.mapped) self.args[7] else null, bank, ids, @intCast(self.ne), @intCast(self.shape.k), self.rig.stream())) orelse return error.Declined;
@@ -2838,8 +2853,8 @@ fn registerGqmmInt8(set: *kc.Set) !void {
     const a = set.a;
     const header = try gqi.kernelHeader();
     for (&int8_launches, 0..) |*l, i| l.* = .{ .name = gqi.NAMES[i], .inputs = &gqi.INPUTS, .outputs = &.{"Y"}, .source = gqi.SOURCES[i], .header = header, .tg_bytes = int8_tg, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
-    const plain: []const Shape = &.{ .{ .rows = 1024, .n = 128, .k = 256 }, .{ .rows = 512, .n = 256, .k = 512 }, .{ .rows = 256, .n = 64, .k = 2048 } };
-    const mapped: []const Shape = &.{ .{ .rows = 256, .n = 128, .k = 512 }, .{ .rows = 64, .n = 64, .k = 2048 } };
+    const plain: []const Shape = &.{ .{ .rows = 1024, .n = 128, .k = 256 }, .{ .rows = 512, .n = 256, .k = 512 }, .{ .rows = 256, .n = 64, .k = 2048 }, .{ .rows = 64, .n = 2048, .k = 512 } };
+    const mapped: []const Shape = &.{ .{ .rows = 256, .n = 128, .k = 512 }, .{ .rows = 64, .n = 64, .k = 2048 }, .{ .rows = 16, .n = 512, .k = 2048 } };
     try set.add(GqmmInt8, .init(a, false, 32), .{ .name = "gather_qmm_int8 (8-bit g64, in order)", .accum = .f32, .depth = host.depthOne, .out = .bf16, .tiles = .{ .{ .size = 64, .step = 1, .min = 16 }, .{ .size = 64, .step = 64, .min = 64 }, .{ .size = 64, .step = 64, .min = 64 } }, .served = plain, .nax = true }, null);
     try set.add(GqmmInt8, .init(a, true, 32), .{ .name = "gather_qmm_int8 mapped (8-bit g64)", .accum = .f32, .depth = host.depthOne, .out = .bf16, .tiles = .{ .{ .size = 16, .step = 1, .min = 4 }, .{ .size = 64, .step = 64, .min = 64 }, .{ .size = 64, .step = 64, .min = 64 } }, .served = mapped, .nax = true }, null);
 }
@@ -3369,6 +3384,58 @@ test "kernel contract moe: the declared int8 gather launches are the wrapper's b
         seen += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), seen);
+}
+
+test "kernel contract moe: the int8 gather serves the mandatory probe widths and its stress sums miss in fp16 and bf16 in every order" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try register(&set);
+    var seen: usize = 0;
+    for (set.kernels.items) |k| {
+        if (!std.mem.startsWith(u8, k.spec.name, "gather_qmm_int8")) continue;
+        const t: *GqmmInt8 = @ptrCast(@alignCast(k.ctx));
+        var probe = k.spec.served[0];
+        for ([_]usize{ 5, 8 }) |rows| {
+            probe.rows = rows;
+            try std.testing.expect(try t.prepare(probe, .nonfinite, 7));
+        }
+        var shape = k.spec.served[0];
+        for (k.spec.served) |x| if (x.k > shape.k) {
+            shape = x;
+        };
+        shape.rows = @min(shape.rows, 4);
+        try std.testing.expect(try t.prepare(shape, .stress, 0xc0de));
+        const n = t.count();
+        const buf = try a.alloc(f64, 4 * n);
+        defer a.free(buf);
+        const want = buf[0..n];
+        const got = buf[n .. 2 * n];
+        const mag = buf[2 * n .. 3 * n];
+        const allow = buf[3 * n ..];
+        try t.reference(want, mag);
+        for (allow, want) |*l, w| l.* = kc.spec.boundExact(k.spec, .bf16, w);
+        var margin = [2]f64{ std.math.inf(f64), std.math.inf(f64) };
+        for ([_]kc.spec.Order{ .sequential, .pairwise, .strided }) |o| {
+            try t.simulate(.f32, o, got);
+            try std.testing.expect(missBy(got, want, allow) <= 1);
+            for ([_]kc.spec.Accum{ .f16, .bf16 }, &margin) |acc, *m| {
+                try t.simulate(acc, o, got);
+                m.* = @min(m.*, missBy(got, want, allow));
+            }
+        }
+        try std.testing.expect(margin[0] >= k.spec.sums.f16);
+        try std.testing.expect(margin[1] >= k.spec.sums.bf16);
+        seen += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), seen);
+}
+
+fn missBy(got: []const f64, want: []const f64, allow: []const f64) f64 {
+    var most: f64 = 0;
+    for (got, want, allow) |g, w, l| most = @max(most, if (g == w) 0 else if (std.math.isFinite(g) or !std.math.isFinite(w)) @abs(g - w) / l else std.math.inf(f64));
+    return most;
 }
 
 test "kernel contract moe: int8 gather kernels pass gates 1-4" {

@@ -363,6 +363,7 @@ fn kernelFor(key: KernelKey) !mlx.mlx_fast_metal_kernel {
     };
     const k = mlx.mlx_fast_metal_kernel_new(name.ptr, in_vec, out_vec, source.ptr, header, true, false);
     if (k.ctx == null) return error.MetalKernelCompileFailed;
+    errdefer _ = mlx.mlx_fast_metal_kernel_free(k);
     try kernels.put(a, key, k);
     return k;
 }

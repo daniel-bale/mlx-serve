@@ -25,6 +25,34 @@ pub const Arms = struct {
 
 pub const Projection = enum { gate_up, down };
 
+pub const COST_GATE_UP: u8 = 8;
+pub const COST_DOWN: u8 = 16;
+
+pub fn effectiveArms(model_type: []const u8, nax: bool, set: Arms) Arms {
+    return if (nax and std.mem.startsWith(u8, model_type, "qwen4")) set else .{};
+}
+
+pub fn armsCode(a: Arms) u8 {
+    return @as(u8, @intFromBool(a.gate_up)) | (@as(u8, @intFromBool(a.down)) << 1);
+}
+
+pub fn namespace(buf: []u8, base: ?[]const u8, a: Arms) ?[]const u8 {
+    const tag = switch (armsCode(a)) {
+        0 => return base,
+        1 => "int8-moe-gateup-v1",
+        2 => "int8-moe-down-v1",
+        else => "int8-moe-all-v1",
+    };
+    return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ base orelse "", if (base != null) "+" else "", tag }) catch base;
+}
+
+pub fn settingsKey(h: anytype, a: Arms) void {
+    if (a.any()) {
+        h.update("\x03int8-moe");
+        h.update(&[_]u8{armsCode(a)});
+    }
+}
+
 const State = struct {
     arms: Arms = .{},
     served: [2]u64 = .{ 0, 0 },
@@ -265,6 +293,42 @@ test "int8 moe arms: bare is both, names pick one, anything else is refused" {
     try testing.expect(parseArms("") == null);
     try testing.expect(parseArms("up") == null);
     try testing.expect(parseArms("down,sideways") == null);
+}
+
+test "int8 moe identity: off keeps the old namespace and key, each other mode is its own" {
+    var bufs: [4][96]u8 = undefined;
+    const modes = [_]Arms{ .{}, .{ .gate_up = true }, .{ .down = true }, .{ .gate_up = true, .down = true } };
+    for ([_]?[]const u8{ null, "layout-v2", "layout-v2+int8-prefill-v1" }) |base| {
+        var seen: [4]?[]const u8 = undefined;
+        for (modes, &bufs, 0..) |m, *buf, i| {
+            seen[i] = namespace(buf, base, m);
+            try testing.expectEqualStrings(seen[i] orelse "", namespace(&bufs[i], base, m) orelse "");
+        }
+        try testing.expectEqual(base == null, seen[0] == null);
+        if (base) |b| try testing.expectEqualStrings(b, seen[0].?);
+        for (1..4) |i| for (0..i) |j| try testing.expect(!std.mem.eql(u8, seen[i].?, seen[j] orelse ""));
+    }
+    var keys: [4]u64 = undefined;
+    var plain = std.hash.Wyhash.init(7);
+    plain.update("settings");
+    const off_key = plain.final();
+    for (modes, &keys) |m, *k| {
+        var h = std.hash.Wyhash.init(7);
+        h.update("settings");
+        settingsKey(&h, m);
+        k.* = h.final();
+    }
+    try testing.expectEqual(off_key, keys[0]);
+    for (1..4) |i| for (0..i) |j| try testing.expect(keys[i] != keys[j]);
+}
+
+test "int8 moe identity: only a qwen4 model on a NAX GPU takes the switch into its cache identity" {
+    const all = Arms{ .gate_up = true, .down = true };
+    try testing.expectEqual(all, effectiveArms("qwen4_moe", true, all));
+    try testing.expectEqual(all, effectiveArms("qwen4_exp", true, all));
+    try testing.expectEqual(Arms{}, effectiveArms("qwen4_moe", false, all));
+    try testing.expectEqual(Arms{}, effectiveArms("qwen3_5_moe", true, all));
+    try testing.expectEqual(Arms{}, effectiveArms("llama", true, all));
 }
 
 fn randomBf16(shape: []const c_int, seed: u64, std_dev: f32, s: mlx.mlx_stream) !mlx.mlx_array {

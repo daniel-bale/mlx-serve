@@ -589,6 +589,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                 if (try gqmm_int8.gateUp(xq, row_map, gate_bank, up_bank, sorted_inds, @intCast(cfg.num_experts), D, self.s)) |pair| {
                     mapped_gate = pair[0];
                     mapped_up = pair[1];
+                    cost_arm |= gqmm_int8.COST_GATE_UP;
                 }
             }
             if (mapped_gate == null and swigluFusedEnabled() and cfg.hidden_act == .silu and clamp != null and
@@ -700,6 +701,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         } else if (try int8Down(self, cfg, expert_act, mw, down_qp, sorted_inds, B * S, self.verifyFeatureEnabled(.routing, skip_shared, B, S))) |value| {
             _ = mlx.mlx_array_free(down_3d);
             down_3d = value;
+            cost_arm |= gqmm_int8.COST_DOWN;
         } else try gatherExpertMm(&down_3d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, sorted_inds, down_qp.bits, down_qp.group_size, down_qp.mode, true, self.s);
         var down_squeezed = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(down_squeezed);
