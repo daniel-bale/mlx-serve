@@ -99,8 +99,6 @@ pub fn setVerifyArmOverride(v: ?bool) void {
     if (builtin.is_test) verify_arm_override = v;
 }
 
-/// Single-slot verify (`B == 1`, `2 <= S <= 8`) on the grouped kernels in place of the fused rows arm, for any served
-/// quant: `MLX_SERVE_MOE_GROUPED_VERIFY=1`.
 pub fn eligibleVerify(batch: c_int, seq: c_int, gate_qp: anytype, up_qp: anytype, down_qp: anytype, has_gate_scale: bool) bool {
     const armed = if (builtin.is_test and verify_arm_override != null) verify_arm_override.? else env.onCached(&verify_arm_cache, .MLX_SERVE_MOE_GROUPED_VERIFY);
     if (!armed or batch != 1 or seq < 2 or seq > VERIFY_MAX_ROWS) return false;

@@ -988,7 +988,6 @@ fn trialLayer(s: mlx.mlx_stream, arm: TrialArm, bank: TrialBank, x: mlx.mlx_arra
     }
 }
 
-/// `n` dependent layers, layer `l` reading bank `l % banks.len` and route table `l % tables.len`.
 fn trialPass(s: mlx.mlx_stream, arm: TrialArm, banks: []const TrialBank, tables: []const mlx.mlx_array, x: mlx.mlx_array, scores: mlx.mlx_array, n: usize) !void {
     var prev = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(prev);
