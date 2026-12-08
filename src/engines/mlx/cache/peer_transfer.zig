@@ -14,6 +14,8 @@ const prefix_cache_mod = @import("prefix_cache.zig");
 const peer_wire = @import("peer_wire.zig");
 const peer_kv = @import("peer_kv.zig");
 const lane_qmm = @import("../../../sdk/blocks/qmm/lane_qmm.zig");
+const gqmm_int8 = @import("../../../sdk/blocks/moe/gather_qmm_int8.zig");
+const verify_qmm_nax = @import("../../../sdk/blocks/linear/verify_qmm_nax.zig");
 const lora_stack = @import("../../../sdk/weights/lora.zig");
 const prefill_mod = @import("../prefill.zig");
 const pack_identity_mod = @import("pack_identity.zig");
@@ -98,6 +100,7 @@ pub fn modelSettingsKey(lm: *const LoadedModel, cfg: *const ModelConfig, xfm: *c
     std.hash.autoHash(&h, plugin_driver.auxSettingsKey(xfm));
     // What the SSD tier namespaces its entries by: int8 prefill writes other K/V, a launch adapter other weights.
     std.hash.autoHash(&h, if (xfm.plugin) |b| lane_qmm.int8Armed(@intFromPtr(b.model)) else false);
+    gqmm_int8.settingsKey(&h, gqmm_int8.effectiveArms(cfg.model_type, verify_qmm_nax.verifyQmmNaxAvailable(), gqmm_int8.arms()));
     var ids_buf: [64]u8 = undefined;
     if (lora_stack.launchNamespace(&ids_buf, lm.path)) |ns| {
         h.update("\x01");

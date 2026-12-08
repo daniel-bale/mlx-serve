@@ -37,6 +37,7 @@ pub const cells = .{
     @import("plugins/qwen4_exp/plugin.zig").EngineBatch,
     @import("plugins/qwen4_exp/qwen4_exp.zig").warm_shared,
     @import("sdk/blocks/attention/nax_attention.zig").naxCli_shared,
+    @import("sdk/blocks/moe/gather_qmm_int8.zig").state_shared,
     @import("sdk/blocks/attention/decode_attn_quant.zig").cli_shared,
     @import("sdk/blocks/dit/w8a8.zig").w8a8State_shared,
     @import("sdk/blocks/moe/gather_qmv_rows.zig").moeStats_shared,

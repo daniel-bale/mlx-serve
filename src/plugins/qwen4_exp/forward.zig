@@ -424,10 +424,13 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
 
         var pre2 = try self.hcReadPending(&h, &lw.hc_mlp.?, 1, total, &pending);
         defer pre2.deinit();
+        self.int8_moe_asked = 0;
+        self.int8_moe_arms = 0;
         const mlp_out = switch (lw.mlp) {
             .moe => |*mw| if (self.dist_tp) |tp| try self.moeTensorParallel(tp, pre2.mixed, mw, @intCast(layer_idx)) else try self.moeMLP(pre2.mixed, mw),
             .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
         };
+        for (ctxs[0..n], offsets[0..n], seqs[0..n]) |row_ctx, row_offset, row_len| row_ctx.int8_moe.note(row_offset, @intCast(row_len), layer_idx, self.int8_moe_asked, self.int8_moe_arms);
         defer _ = mlx.mlx_array_free(mlp_out);
         try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, 1, total, if (layer_idx + 1 < n_layers) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending);
         if (prefillEvalCadenceApplies(total) and ((layer_idx + 1) % eval_cadence == 0 or layer_idx + 1 == n_layers)) {
@@ -620,10 +623,13 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         var pre2: HcRead = if (si.hc) try self.hcReadStandin(h, batch, seq_len) else try self.hcReadPending(&h, &lw.hc_mlp.?, batch, seq_len, &pending);
         defer pre2.deinit();
         try prof.lap(pre2.mixed, .hc_read);
+        self.int8_moe_asked = 0;
+        self.int8_moe_arms = 0;
         const mlp_out = if (si.mlp) try standinRef(pre2.mixed) else switch (lw.mlp) {
             .moe => |*mw| if (self.dist_tp) |tp| try self.moeTensorParallel(tp, pre2.mixed, mw, li) else try self.moeMLP(pre2.mixed, mw),
             .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
         };
+        ctx.int8_moe.note(@intCast(offset), @intCast(seq_len), li, self.int8_moe_asked, self.int8_moe_arms);
         defer _ = mlx.mlx_array_free(mlp_out);
         try prof.lap(mlp_out, .mlp);
         if (layer_idx == 0) if (Trunk.qwen4_trace) |tr| {

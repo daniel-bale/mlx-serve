@@ -18,6 +18,8 @@ const pack_identity = @import("cache/pack_identity.zig");
 const warm_requests = @import("warm_requests.zig");
 const kv_disk_cache = @import("cache/ssd/disk_tier.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
+const gqmm_int8 = @import("../../sdk/blocks/moe/gather_qmm_int8.zig");
+const verify_qmm_nax = @import("../../sdk/blocks/linear/verify_qmm_nax.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
 const tokenize_cache_mod = @import("../../host/tokenizer/cache.zig");
 const model_registry_mod = @import("../../host/registry/registry.zig");
@@ -917,7 +919,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             const int8 = if (xfm_ptr.plugin) |b| lane_qmm.int8Armed(@intFromPtr(b.model)) else false;
             // A launch's adapters change what the stored K/V mean (runtime ones at least): the launch's
             // id joins the layout namespace, so each launch gets its own SSD root beside `base`.
-            const base_ns = kv_disk_cache.int8PrefillNamespace(&ns_buf, params.config.cacheLayoutNamespace(), int8);
+            var moe_buf: [160]u8 = undefined;
+            const moe_arms = gqmm_int8.effectiveArms(params.config.model_type, verify_qmm_nax.verifyQmmNaxAvailable(), gqmm_int8.arms());
+            const prefill_ns = kv_disk_cache.int8PrefillNamespace(&ns_buf, params.config.cacheLayoutNamespace(), int8);
+            const base_ns = gqmm_int8.namespace(&moe_buf, prefill_ns, moe_arms);
             const layout_ns: ?[]const u8 = blk: {
                 const ids = lora_stack.launchNamespace(&ids_buf, entry.path) orelse break :blk base_ns;
                 break :blk std.fmt.bufPrint(&compose_buf, "{s}|{s}", .{ base_ns orelse "", ids }) catch break :blk base_ns;

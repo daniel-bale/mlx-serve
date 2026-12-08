@@ -22,6 +22,7 @@ const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
 const SSMCacheEntry = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
 const nextSsmMemberGen = @import("../../engines/mlx/ssm/group.zig").nextSsmMemberGen;
 const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
+const gqmm_int8 = @import("../../sdk/blocks/moe/gather_qmm_int8.zig");
 const qwen4 = @import("plugin.zig");
 const ple_gpu = @import("ple_gpu.zig");
 const fixture = @import("fixture.zig");
@@ -410,4 +411,45 @@ test "qwen4_exp served: an image prompt (M-RoPE table, rows spliced across a chu
         try oracle.check(try g.adopt(try x.forwardWith(&slot.ctx, try tokens(&g, ch.ids))), null, false);
     }
     try oracle.close();
+}
+
+fn prefillTrace(x: *Transformer, prompt: []const u32) !gqmm_int8.Trace {
+    try x.resetCache();
+    var tok: Tokenizer = undefined;
+    const clock = test_clock.Frozen.init(testing.io);
+    var gen = try Generator.initWithOptions(clock.io(), testing.allocator, x, &tok, prompt, 1, .{ .temperature = 0.0 }, &.{}, .{ .pinned_prefill_chunk = 512 });
+    defer gen.deinit(testing.allocator);
+    return gen.ctx.int8_moe.take() orelse error.NothingPublished;
+}
+
+test "qwen4_exp int8 moe: the engine publishes each evaluated prefill chunk, a faulted chunk fails its request alone, and the next request reports only its own" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const p = try Pair.open(.q4, 5);
+    defer p.close();
+    gqmm_int8.setArms(.{ .gate_up = true, .down = true });
+    defer gqmm_int8.setArms(.{});
+    defer mlx.resetFaultChunkForTest();
+    var prompt: [1600]u32 = undefined;
+    for (&prompt, 0..) |*v, i| v.* = @intCast(1 + (i * 7) % 127);
+
+    const first = try prefillTrace(&p.served, &prompt);
+    try testing.expect(first.n > 0);
+    var at: u32 = 0;
+    for (first.runs[0..first.n]) |r| {
+        try testing.expectEqual(at, r.start);
+        try testing.expect(r.gate_up_asked != 0 and r.gate_up_asked == r.down_asked);
+        try testing.expectEqual(@as(u128, 0), r.gate_up & ~r.gate_up_asked);
+        at += r.len * r.count;
+    }
+    try testing.expectEqual(@as(u32, prompt.len - 1), at);
+
+    mlx.resetFaultChunkForTest();
+    mlx.fault_chunk.get().at = 2;
+    try testing.expectError(error.OutOfMemory, prefillTrace(&p.served, &prompt));
+
+    mlx.resetFaultChunkForTest();
+    const again = try prefillTrace(&p.served, &prompt);
+    var a: [2048]u8 = undefined;
+    var b: [2048]u8 = undefined;
+    try testing.expectEqualStrings(first.line(&a).text, again.line(&b).text);
 }

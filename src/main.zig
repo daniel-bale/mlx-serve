@@ -291,6 +291,10 @@ fn printUsage(io: std.Io) void {
         \\  --int8-qk           Run the hd-256 prefill attention of dense Qwen
         \\                        models with int8 Q/K (NAX GPUs, lossy, wins
         \\                        from ~32k tokens).
+        \\  --int8-moe[=gateup|down|all]
+        \\                      Run the sorted expert gate/up and/or down prefill
+        \\                        GEMMs of 8-bit g64 MoE packs with int8 activations
+        \\                        (qwen4, NAX GPUs, lossy; bare = all).
         \\  --lm-head-mxfp8 / --no-lm-head-mxfp8
         \\                      Quantize a dense bf16 lm_head to MXFP8 at load, vLLM's
         \\                        VLLM_MXFP8_LM_HEAD bytes (lossy; half the head's bytes
@@ -1140,6 +1144,13 @@ pub fn main(init: std.process.Init) !void {
             @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = true;
         } else if (std.mem.eql(u8, args[i], "--no-w8a8")) {
             @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = false;
+        } else if (std.mem.eql(u8, args[i], "--int8-moe") or std.mem.startsWith(u8, args[i], "--int8-moe=")) {
+            const gqmm_int8 = @import("sdk/blocks/moe/gather_qmm_int8.zig");
+            const value: ?[]const u8 = if (std.mem.indexOfScalar(u8, args[i], '=')) |eq| args[i][eq + 1 ..] else null;
+            gqmm_int8.setArms(gqmm_int8.parseArms(value) orelse {
+                log.err("--int8-moe: expected gateup, down or all, got '{s}'\n", .{value.?});
+                std.process.exit(1);
+            });
         } else if (std.mem.eql(u8, args[i], "--int8-qk")) {
             @import("sdk/blocks/attention/nax_attention.zig").naxCli().int8_qk_cli = true;
         } else if (std.mem.eql(u8, args[i], "--lm-head-mxfp8")) {

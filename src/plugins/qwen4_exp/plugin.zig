@@ -73,10 +73,10 @@ fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) c
 
 /// P8 debt (`engines/mlx/plugin/intree.zig`): the engine's context of the serial forward in flight when the MLX
 /// engine serves this plugin in-tree; the slot's M-RoPE table rides it.
-pub fn engineCtx() *?*const ForwardCtx {
+pub fn engineCtx() *?*ForwardCtx {
     return EngineCtx.get();
 }
-pub const EngineCtx = @import("../../sdk/util/shared.zig").SharedThreadLocal(?*const ForwardCtx, "qwen4_engine_ctx", null, @This());
+pub const EngineCtx = @import("../../sdk/util/shared.zig").SharedThreadLocal(?*ForwardCtx, "qwen4_engine_ctx", null, @This());
 
 /// Each slot's engine context of the batched forward in flight (`intree.enterBatch`), else empty.
 pub fn engineBatch() *[]const *const ForwardCtx {
@@ -377,6 +377,7 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         return e;
     };
     defer _ = mlx.mlx_array_free(res);
+    if (f.mode == .prefill) if (ec) |e| e.int8_moe.stageFrom(&ctx.int8_moe);
     if (sc.own) |o| o.pos = offset;
     if (ctx.ple_pending) |p| out.owed = if (p.gpu) .history else .input;
     if (f.logits == .none) {

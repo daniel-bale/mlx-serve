@@ -10,6 +10,7 @@ const log = @import("../../../sdk/util/log.zig");
 const outside_mod = @import("../outside.zig");
 const distributed_mod = @import("../../../engines/mlx/cluster/distributed.zig");
 const gather_qmm_nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
+const gqmm_int8 = @import("../../../sdk/blocks/moe/gather_qmm_int8.zig");
 const gather_qmv = @import("../../../sdk/blocks/moe/gather_qmv.zig");
 const gather_qmv_rows = @import("../../../sdk/blocks/moe/gather_qmv_rows.zig");
 const down_reduce = @import("../../../sdk/blocks/moe/down_reduce.zig");
@@ -496,6 +497,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     } else if (do_sort) {
         gather_qmv_rows.moeStats().moe_sorted_layers +%= 1;
         cost_arm = 2;
+        self.int8_moe_asked |= gqmm_int8.asked(self.verifyFeatureEnabled(.routing, skip_shared, B, S));
         // ── Global-sort prefill path ──
 
         // Flatten inds → [N] where N = B*S*K
@@ -578,7 +580,21 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             defer _ = mlx.mlx_array_free(row_map);
             try mlx.check(mlx.mlx_astype(&row_map, lhs_idx, .uint32, self.s));
             const clamp = swigluClampLimit(cfg.swiglu_limit, cfg.swiglu_clamp);
-            if (swigluFusedEnabled() and cfg.hidden_act == .silu and clamp != null and
+            const gate_bank = gqmm_int8.Bank{ .w = mw.switch_gate_w, .sc = mw.switch_gate_s, .bi = mw.switch_gate_b };
+            const up_bank = gqmm_int8.Bank{ .w = mw.switch_up_w, .sc = mw.switch_up_s, .bi = mw.switch_up_b };
+            if (int8GateUpEligible(cfg, mw, gate_qp, up_qp, clamp, B * S) and
+                gqmm_int8.preflight(.gate_up, x_flat, @intCast(cfg.num_experts), &.{ gate_bank, up_bank }, gate_qp.bits, gate_qp.group_size, self.s))
+            {
+                const xq = try gqmm_int8.quantize(x_flat, self.s);
+                defer xq.deinit();
+                if (try gqmm_int8.gateUp(xq, row_map, gate_bank, up_bank, sorted_inds, @intCast(cfg.num_experts), D, self.s)) |pair| {
+                    mapped_gate = pair[0];
+                    mapped_up = pair[1];
+                    cost_arm |= gqmm_int8.COST_GATE_UP;
+                    self.int8_moe_arms |= gqmm_int8.COST_GATE_UP;
+                }
+            }
+            if (mapped_gate == null and swigluFusedEnabled() and cfg.hidden_act == .silu and clamp != null and
                 mw.gate_expert_scale.ctx == null and mw.up_expert_scale.ctx == null and
                 gate_qp.bits == up_qp.bits and gate_qp.group_size == up_qp.group_size)
             {
@@ -593,7 +609,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                     fused_act = act;
                 }
             }
-            if (fused_act == null) {
+            if (fused_act == null and mapped_gate == null) {
                 mapped_gate = try gather_qmm_nax.sortedGatherMapped(x_tok, row_map, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, sorted_inds, gate_qp.bits, gate_qp.group_size, gate_qp.mode.isFp4(), nax_available, self.s);
                 mapped_up = try gather_qmm_nax.sortedGatherMapped(x_tok, row_map, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, sorted_inds, up_qp.bits, up_qp.group_size, up_qp.mode.isFp4(), nax_available, self.s);
                 if (mapped_gate == null or mapped_up == null) {
@@ -684,6 +700,11 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                 Once.logged = true;
                 log.info("[mtp-verify] paired expert down verify engaged (assignments={d})\n", .{total_inds});
             }
+        } else if (try int8Down(self, cfg, expert_act, mw, down_qp, sorted_inds, B * S, self.verifyFeatureEnabled(.routing, skip_shared, B, S))) |value| {
+            _ = mlx.mlx_array_free(down_3d);
+            down_3d = value;
+            cost_arm |= gqmm_int8.COST_DOWN;
+            self.int8_moe_arms |= gqmm_int8.COST_DOWN;
         } else try gatherExpertMm(&down_3d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, sorted_inds, down_qp.bits, down_qp.group_size, down_qp.mode, true, self.s);
         var down_squeezed = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(down_squeezed);
@@ -708,9 +729,12 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                     Once.verify_logged = true;
                     log.info("[mtp-verify] fused expert reduction verify engaged (tokens={d})\n", .{B * S});
                 }
-            } else if (!Once.prefill_logged) {
-                Once.prefill_logged = true;
-                log.info("[moe] fused prefill weighted sum engaged (tokens={d})\n", .{B * S});
+            } else {
+                verify_projection.moe_prefill_reduce_calls +%= 1;
+                if (!Once.prefill_logged) {
+                    Once.prefill_logged = true;
+                    log.info("[moe] fused prefill weighted sum engaged (tokens={d})\n", .{B * S});
+                }
             }
         } else {
             // Inverse permute → original order, then reshape back to [B,S,K,hidden].
@@ -1311,4 +1335,20 @@ pub fn moeRoutingClosureCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vect
     const out_arr = [_]mlx.mlx_array{ inds_norm.inds, inds_norm.norm_scores };
     res.* = mlx.mlx_vector_array_new_data(&out_arr, 2);
     return 0;
+}
+
+fn int8GateUpEligible(cfg: anytype, mw: *const MoeMlpWeights, gate_qp: QuantParams, up_qp: QuantParams, clamp: ?u32, tokens: c_int) bool {
+    return gqmm_int8.arms().gate_up and tokens >= gqmm_int8.MIN_TOKENS and cfg.hidden_act == .silu and clamp != null and clamp.? == 0 and
+        gate_qp.mode == .affine and up_qp.mode == .affine and gate_qp.bits == up_qp.bits and gate_qp.group_size == up_qp.group_size and
+        mw.gate_expert_scale.ctx == null and mw.up_expert_scale.ctx == null;
+}
+
+fn int8Down(self: *Trunk, cfg: anytype, act: mlx.mlx_array, mw: *const MoeMlpWeights, down_qp: QuantParams, sorted_inds: mlx.mlx_array, tokens: c_int, verify_rows: bool) !?mlx.mlx_array {
+    if (verify_rows or !gqmm_int8.arms().down or tokens < gqmm_int8.MIN_TOKENS or down_qp.mode != .affine) return null;
+    const bank = gqmm_int8.Bank{ .w = mw.switch_down_w, .sc = mw.switch_down_s, .bi = mw.switch_down_b };
+    const experts: c_int = @intCast(cfg.num_experts);
+    if (!gqmm_int8.preflight(.down, act, experts, &.{bank}, down_qp.bits, down_qp.group_size, self.s)) return null;
+    const aq = try gqmm_int8.quantize(act, self.s);
+    defer aq.deinit();
+    return gqmm_int8.down(aq, bank, sorted_inds, experts, mlx.getShape(act)[mlx.getShape(act).len - 1], self.s);
 }

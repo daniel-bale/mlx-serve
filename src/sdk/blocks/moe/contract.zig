@@ -259,7 +259,7 @@ const Gather = struct {
     base_bytes: std.ArrayList(u8) = .empty,
 
     fn init(a: std.mem.Allocator, kind: Kind, f: Fmt, b: u32, g: usize) Gather {
-        const di: usize = @intFromEnum(dequantOf(f));
+        const di: usize = @backingInt(dequantOf(f));
         const l: *const metal.Launch = switch (kind) {
             .qmv => &qmv_launches[di][0],
             .gateup, .gateup_rows => &gateup_launches[di],
@@ -683,7 +683,7 @@ const Gather = struct {
                     list[len] = v;
                     len += 1;
                 }
-                try self.base.launch(&down_launches[@intFromEnum(dequantOf(self.fmt()))], solo.geometry(solo.shape).?, list[0..len]);
+                try self.base.launch(&down_launches[@backingInt(dequantOf(self.fmt()))], solo.geometry(solo.shape).?, list[0..len]);
                 try self.base_bytes.appendSlice(self.rig.a, self.base.outputBytes());
                 continue;
             }
@@ -2598,10 +2598,11 @@ const GqmmNax = struct {
             .mapped => try gqn.sortedGatherMapped(x[0], x[11], x[1], x[2], bias, ids, bits, group, self.mx(), true, s),
             .paired => if (self.weighted)
                 try gqn.sortedGateUpWeighted(x[0], x[11], x[1], x[2], bias, x[4], x[5], up_bias, ids, x[10], x[14], self.limit, bits, group, self.mx(), true, s)
-            else try gqn.sortedGateUpScaled(x[0], x[11], x[1], x[2], bias, x[4], x[5], up_bias, ids, x[10], self.limit, .{
-                .gate = if (self.escv[0].len > 0) x[12] else null,
-                .up = if (self.escv[1].len > 0) x[13] else null,
-            }, bits, group, self.mx(), true, s),
+            else
+                try gqn.sortedGateUpScaled(x[0], x[11], x[1], x[2], bias, x[4], x[5], up_bias, ids, x[10], self.limit, .{
+                    .gate = if (self.escv[0].len > 0) x[12] else null,
+                    .up = if (self.escv[1].len > 0) x[13] else null,
+                }, bits, group, self.mx(), true, s),
         } orelse return error.Declined;
         defer _ = mlx.mlx_array_free(y);
         return self.rig.bytesOf(&.{y});
@@ -2659,6 +2660,220 @@ fn registerNax(set: *kc.Set) !void {
     both.esc = 3;
     both.limit = 7;
     try set.add(GqmmNax, both, .{ .name = "gather_qmm_nax paired bf16 (NVFP4, gate and up scales, limit 7)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = "take (the row map) -> " ++ gather ++ " for gate and up -> take (the scales) -> multiply -> clampedSwiGLU", .served = paired[0..1] }, null);
+}
+
+const gqi = @import("gather_qmm_int8.zig");
+const int8_tg: u32 = 2 * 64 * 80 + 2 * 2 * 64 * 2;
+var int8_launches: [2]metal.Launch = undefined;
+
+fn int8SumErr(terms: usize, mag: f64) f64 {
+    return spec.gamma(@floatFromInt(terms + 16), host.U) * mag;
+}
+
+const GqmmInt8 = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    mapped: bool,
+    ne: usize,
+    bank: Bank,
+    shape: Shape = undefined,
+    m: usize = 0,
+    xq: []f64 = &.{},
+    scale: []f64 = &.{},
+    xsum: []f64 = &.{},
+    ids: []f64 = &.{},
+    rmap: []f64 = &.{},
+    args: [8]mlx.mlx_array = undefined,
+
+    fn init(a: std.mem.Allocator, mapped: bool, ne: usize) GqmmInt8 {
+        return .{ .rig = metal.Rig.init(a), .launch = &int8_launches[@intFromBool(mapped)], .mapped = mapped, .ne = ne, .bank = Bank.init(.affine, 8, 64) };
+    }
+
+    pub fn deinit(self: *GqmmInt8) void {
+        const a = self.rig.a;
+        self.rig.deinit();
+        self.bank.deinit(a);
+        for ([_][]f64{ self.xq, self.scale, self.xsum, self.ids, self.rmap }) |s| a.free(s);
+    }
+
+    fn routed(self: *const GqmmInt8, shape: Shape) usize {
+        return if (self.mapped) 4 * shape.rows else @max(shape.rows, 16);
+    }
+
+    fn xrows(self: *const GqmmInt8, shape: Shape) usize {
+        return if (self.mapped) shape.rows else self.routed(shape);
+    }
+
+    pub fn geometry(self: *const GqmmInt8, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.n % 64 != 0 or shape.k % 64 != 0 or self.routed(shape) < 16) return null;
+        const mt: c_int = @intCast(naxMaxTiles(self.routed(shape), self.ne, 64));
+        var g = metal.Geometry{ .grid = .{ @intCast(shape.n / 64 * 128), mt, 1 }, .tg = .{ 128, 1, 1 } };
+        g.out(&.{ @intCast(self.routed(shape)), 1, @intCast(shape.n) }, .bfloat16);
+        g.int("K", shape.k);
+        g.int("N", shape.n);
+        return g;
+    }
+
+    pub fn prepare(self: *GqmmInt8, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        const a = self.rig.a;
+        self.shape = shape;
+        for ([_]*[]f64{ &self.xq, &self.scale, &self.xsum, &self.ids, &self.rmap }) |p| {
+            a.free(p.*);
+            p.* = &.{};
+        }
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const stress = fill == .stress;
+        const k = shape.k;
+        const kg = k / 64;
+        const rows = self.xrows(shape);
+        self.m = self.routed(shape);
+        try self.bank.fill(a, rng, self.ne * shape.n, k, .bfloat16, stress);
+        if (stress) {
+            const aff = &self.bank.aff;
+            const half = k / 2;
+            for (0..self.ne * shape.n) |r| {
+                const row = aff.codes[r * k ..][0..k];
+                for (row[0..half]) |*c| c.* = rng.intRangeAtMost(u8, 0, 15);
+                row[0] = 1;
+                for (0..half) |i| row[half + i] = row[(i + 1) % half];
+            }
+            const words = try host.packAffine(a, aff.codes, self.ne * shape.n, k, aff.bits);
+            a.free(aff.words);
+            aff.words = words;
+        }
+        self.ids = try a.alloc(f64, self.m);
+        raggedIds(self.ids, self.ne);
+        self.rmap = try a.alloc(f64, self.m);
+        for (self.rmap, 0..) |*v, i| v.* = @floatFromInt((i * 73 + 11) % rows);
+        self.xq = try host.ints(a, rng, rows * k, -127, 127);
+        self.scale = try host.uniform(a, rng, rows * kg, 1e-3, 1e-2, .float32);
+        if (stress) {
+            const top: f64 = 128;
+            const most = @as(f64, 0x1p22) / (top * @as(f64, @floatFromInt(k / 2 + 1)));
+            var amp = @max(1, @min(127, @floor(most)));
+            if (@mod(amp, 2) == 0) amp -= 1;
+            for (0..rows) |r| for (0..k) |c| {
+                const sign: f64 = if (r % 2 == 0) 1 else -1;
+                self.xq[r * k + c] = if (c == 0) 0 else if (c < k / 2) sign * amp else -sign * amp;
+            };
+            @memset(self.scale, 1);
+        }
+        if (fill == .nonfinite) host.plant(self.scale, rows, kg);
+        self.xsum = try a.alloc(f64, rows * kg);
+        for (0..rows) |r| for (0..kg) |g| {
+            self.xsum[r * kg + g] = spec.roundTo(.f32, self.scale[r * kg + g] * host.sum(self.xq[r * k + g * 64 ..][0..64]));
+        };
+        const xs = try a.alloc(f64, rows * 2 * kg);
+        defer a.free(xs);
+        for (0..rows) |r| {
+            @memcpy(xs[r * 2 * kg ..][0..kg], self.scale[r * kg ..][0..kg]);
+            @memcpy(xs[r * 2 * kg + kg ..][0..kg], self.xsum[r * kg ..][0..kg]);
+        }
+        self.rig.reset();
+        const m: c_int = @intCast(self.m);
+        const ids = try self.rig.input(.uint32, &.{m}, self.ids);
+        const mt = naxMaxTiles(self.m, self.ne, 64);
+        const tiles = try a.alloc(u32, 4 * mt);
+        defer a.free(tiles);
+        const tc = hostTiles(self.ids, self.ne, 64, mt, tiles);
+        const tf = try a.alloc(f64, tiles.len);
+        defer a.free(tf);
+        for (tf, tiles) |*o, v| o.* = @floatFromInt(v);
+        const b = try self.bank.bind(&self.rig, .bfloat16, self.ne, shape.n, k);
+        self.args = .{
+            try self.rig.input(.int8, &.{ @intCast(rows), @intCast(k) }, self.xq),
+            try self.rig.input(.float32, &.{ @intCast(rows), @intCast(2 * kg) }, xs),
+            b[0],
+            b[1],
+            b[2],
+            try self.rig.input(.uint32, &.{@intCast(tf.len)}, tf),
+            try self.rig.input(.uint32, &.{1}, &.{@floatFromInt(tc)}),
+            if (self.mapped) try self.rig.input(.uint32, &.{m}, self.rmap) else ids,
+        };
+        return true;
+    }
+
+    pub fn run(self: *GqmmInt8) !void {
+        if (!device_mod.naxAvailable()) return error.NaxOnly;
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const GqmmInt8) usize {
+        return self.m * self.shape.n;
+    }
+
+    fn outputs(self: *const GqmmInt8, want: []f64, mag: ?[]f64, acc: ?spec.Accum, order: spec.Order) !void {
+        const n = self.shape.n;
+        const k = self.shape.k;
+        const kg = k / 64;
+        const terms = try self.rig.a.alloc(f64, 2 * kg);
+        defer self.rig.a.free(terms);
+        for (0..self.m) |r| {
+            const e: usize = @intFromFloat(self.ids[r]);
+            const at: usize = if (self.mapped) @intFromFloat(self.rmap[r]) else r;
+            for (0..n) |j| {
+                const row = e * n + j;
+                var size: f64 = 0;
+                for (0..kg) |g| {
+                    var c: f64 = 0;
+                    for (g * 64..(g + 1) * 64) |i| c += self.xq[at * k + i] * (@as(f64, @floatFromInt(self.bank.aff.codes[row * k + i])) - 128);
+                    const s = self.bank.aff.scales[row * kg + g];
+                    const b = self.bank.aff.biases[row * kg + g];
+                    const as = self.scale[at * kg + g];
+                    const xsum = self.xsum[at * kg + g];
+                    terms[2 * g] = c * as * s;
+                    terms[2 * g + 1] = xsum * (b + 128 * s);
+                    size += @abs(c * as * s) + @abs(xsum) * (@abs(b) + 128 * @abs(s));
+                }
+                const i = r * n + j;
+                want[i] = if (acc) |ac| spec.sumIn(ac, order, terms) else host.sum(terms);
+                if (mag) |mg| mg[i] = host.allowance(int8SumErr(2 * kg, size));
+            }
+        }
+    }
+
+    fn expectResidual(self: *const GqmmInt8, want: []const f64) !void {
+        const k = self.shape.k;
+        for (0..self.m) |r| {
+            const e: usize = @intFromFloat(self.ids[r]);
+            const at: usize = if (self.mapped) @intFromFloat(self.rmap[r]) else r;
+            for (0..self.shape.n) |j| {
+                var dot: i64 = 0;
+                for (0..k) |i| dot += @as(i64, @intFromFloat(self.xq[at * k + i])) * @as(i64, self.bank.aff.codes[(e * self.shape.n + j) * k + i]);
+                try std.testing.expect(dot != 0);
+                try std.testing.expectEqual(@as(f64, @floatFromInt(dot)), want[r * self.shape.n + j]);
+            }
+        }
+    }
+
+    pub fn reference(self: *const GqmmInt8, want: []f64, mag: []f64) !void {
+        try self.outputs(want, mag, null, .sequential);
+    }
+
+    pub fn simulate(self: *const GqmmInt8, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.outputs(out, null, acc, order);
+    }
+
+    fn wrapper(self: *GqmmInt8) ![]const u8 {
+        const q = gqi.Quantized{ .vals = self.args[0], .scales = self.args[1], .rows = @intCast(self.xrows(self.shape)) };
+        const ids = self.rig.ins.items[0].view;
+        const bank = gqi.Bank{ .w = self.args[2], .sc = self.args[3], .bi = self.args[4] };
+        const y = (try gqi.sortedGather(q, if (self.mapped) self.args[7] else null, bank, ids, @intCast(self.ne), @intCast(self.shape.k), self.rig.stream())) orelse return error.Declined;
+        defer _ = mlx.mlx_array_free(y);
+        return self.rig.bytesOf(&.{y});
+    }
+};
+
+fn registerGqmmInt8(set: *kc.Set) !void {
+    const a = set.a;
+    const header = try gqi.kernelHeader();
+    for (&int8_launches, 0..) |*l, i| l.* = .{ .name = gqi.NAMES[i], .inputs = &gqi.INPUTS, .outputs = &.{"Y"}, .source = gqi.SOURCES[i], .header = header, .tg_bytes = int8_tg, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
+    const plain: []const Shape = &.{ .{ .rows = 1024, .n = 128, .k = 256 }, .{ .rows = 512, .n = 256, .k = 512 }, .{ .rows = 256, .n = 64, .k = 2048 }, .{ .rows = 64, .n = 2048, .k = 512 } };
+    const mapped: []const Shape = &.{ .{ .rows = 256, .n = 128, .k = 512 }, .{ .rows = 64, .n = 64, .k = 2048 }, .{ .rows = 16, .n = 512, .k = 2048 } };
+    try set.add(GqmmInt8, .init(a, false, 32), .{ .name = "gather_qmm_int8 (8-bit g64, in order)", .accum = .f32, .depth = host.depthOne, .out = .bf16, .tiles = .{ .{ .size = 64, .step = 1, .min = 16 }, .{ .size = 64, .step = 64, .min = 64 }, .{ .size = 64, .step = 64, .min = 64 } }, .served = plain, .nax = true }, null);
+    try set.add(GqmmInt8, .init(a, true, 32), .{ .name = "gather_qmm_int8 mapped (8-bit g64)", .accum = .f32, .depth = host.depthOne, .out = .bf16, .tiles = .{ .{ .size = 16, .step = 1, .min = 4 }, .{ .size = 64, .step = 64, .min = 64 }, .{ .size = 64, .step = 64, .min = 64 } }, .served = mapped, .nax = true }, null);
 }
 
 // ── the stream-read microbenchmark ──
@@ -2785,6 +3000,7 @@ pub fn register(set: *kc.Set) !void {
     try registerRouter(set);
     try registerVerify(set);
     try registerNax(set);
+    try registerGqmmInt8(set);
     try registerStream(set);
 }
 
@@ -3160,6 +3376,101 @@ test "kernel contract moe: NAX gather kernels pass gates 1-4" {
     var t: kc.gates.Tally = .{};
     try kc.gates.runAll(a, mine.items, 0xc0de, &t);
     std.debug.print("SUMMARY gather_qmm_nax: {d}/{d} pass gates 1-4, {d} known, {d} need NAX\n", .{ t.passed, t.kernels, t.known, t.skipped });
+    try std.testing.expectEqual(@as(usize, 0), t.skipped);
+    try std.testing.expectEqual(mine.items.len, t.passed);
+    try std.testing.expectEqual(@as(usize, 0), t.problems());
+}
+
+test "kernel contract moe: the declared int8 gather launches are the wrapper's bytes" {
+    if (mlx.noGpuBackend() or !device_mod.naxAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try register(&set);
+    var seen: usize = 0;
+    for (set.kernels.items) |k| {
+        if (!std.mem.startsWith(u8, k.spec.name, "gather_qmm_int8")) continue;
+        const t: *GqmmInt8 = @ptrCast(@alignCast(k.ctx));
+        for (k.spec.served) |shape| {
+            try std.testing.expect(try t.prepare(shape, .random, 7));
+            try t.run();
+            const ours = try a.dupe(u8, t.rig.outputBytes());
+            defer a.free(ours);
+            try std.testing.expectEqualSlices(u8, try t.wrapper(), ours);
+        }
+        seen += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), seen);
+}
+
+test "kernel contract moe: the int8 gather serves the mandatory probe widths and its stress sums miss in fp16 and bf16 in every order" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try register(&set);
+    var seen: usize = 0;
+    for (set.kernels.items) |k| {
+        if (!std.mem.startsWith(u8, k.spec.name, "gather_qmm_int8")) continue;
+        const t: *GqmmInt8 = @ptrCast(@alignCast(k.ctx));
+        var probe = k.spec.served[0];
+        for ([_]usize{ 5, 8 }) |rows| {
+            probe.rows = rows;
+            try std.testing.expect(try t.prepare(probe, .nonfinite, 7));
+        }
+        var shape = k.spec.served[0];
+        for (k.spec.served) |x| if (x.k > shape.k) {
+            shape = x;
+        };
+        shape.rows = @min(shape.rows, 4);
+        try std.testing.expect(try t.prepare(shape, .stress, 0xc0de +% std.hash.Wyhash.hash(0, k.spec.name)));
+        const n = t.count();
+        const buf = try a.alloc(f64, 4 * n);
+        defer a.free(buf);
+        const want = buf[0..n];
+        const got = buf[n .. 2 * n];
+        const mag = buf[2 * n .. 3 * n];
+        const allow = buf[3 * n ..];
+        try t.reference(want, mag);
+        try t.expectResidual(want);
+        for (allow, want) |*l, w| l.* = kc.spec.boundExact(k.spec, .bf16, w);
+        var margin = [2]f64{ std.math.inf(f64), std.math.inf(f64) };
+        for ([_]kc.spec.Order{ .sequential, .pairwise, .strided }) |o| {
+            try t.simulate(.f32, o, got);
+            try std.testing.expect(missBy(got, want, allow) <= 1);
+            for ([_]kc.spec.Accum{ .f16, .bf16 }, &margin) |acc, *m| {
+                try t.simulate(acc, o, got);
+                m.* = @min(m.*, missBy(got, want, allow));
+            }
+        }
+        try std.testing.expect(margin[0] >= k.spec.sums.f16);
+        try std.testing.expect(margin[1] >= k.spec.sums.bf16);
+        seen += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), seen);
+}
+
+fn missBy(got: []const f64, want: []const f64, allow: []const f64) f64 {
+    var most: f64 = 0;
+    for (got, want, allow) |g, w, l| most = @max(most, if (g == w) 0 else if (std.math.isFinite(g) or !std.math.isFinite(w)) @abs(g - w) / l else std.math.inf(f64));
+    return most;
+}
+
+test "kernel contract moe: int8 gather kernels pass gates 1-4" {
+    if (!@import("builtin").os.tag.isDarwin() or mlx.noGpuBackend() or mlx.virtualGpu() or !device_mod.naxAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try register(&set);
+    var mine: std.ArrayList(kc.gates.Kernel) = .empty;
+    defer mine.deinit(a);
+    for (set.kernels.items) |k| {
+        if (std.mem.startsWith(u8, k.spec.name, "gather_qmm_int8")) try mine.append(a, k);
+    }
+    try std.testing.expectEqual(@as(usize, 2), mine.items.len);
+    var t: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, mine.items, 0xc0de, &t);
+    std.debug.print("SUMMARY gather_qmm_int8: {d}/{d} pass gates 1-4, {d} known, {d} need NAX\n", .{ t.passed, t.kernels, t.known, t.skipped });
     try std.testing.expectEqual(@as(usize, 0), t.skipped);
     try std.testing.expectEqual(mine.items.len, t.passed);
     try std.testing.expectEqual(@as(usize, 0), t.problems());

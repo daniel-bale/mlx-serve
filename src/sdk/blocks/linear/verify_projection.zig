@@ -35,6 +35,8 @@ pub var mtp_verify_indexed_input_calls: u64 = 0;
 
 pub var mtp_verify_expert_reduce_calls: u64 = 0;
 
+pub var moe_prefill_reduce_calls: u64 = 0;
+
 pub var mtp_verify_expert_pairs_calls: u64 = 0;
 
 pub var mtp_verify_attn_rows_calls: u64 = 0;
