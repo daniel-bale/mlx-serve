@@ -520,6 +520,11 @@ pub const SpecAdopt = union(enum) {
     decline_head_no_history,
 };
 
+pub fn headRowAgrees(entry_tokens: []const u32, prompt_ids: []const u32, matched: usize) bool {
+    if (matched >= entry_tokens.len) return true;
+    return matched < prompt_ids.len and entry_tokens[matched] == prompt_ids[matched];
+}
+
 /// PURE: a restore one row past a history whose next row's hidden was kept (a decode-end commit).
 pub fn specCarriesOneRow(base_pos: usize, snap_step: usize, matched: usize, has_tail: bool) bool {
     return has_tail and matched > base_pos and matched - base_pos == snap_step + 1;
@@ -995,7 +1000,8 @@ pub const HotPrefixCache = struct {
         return restoreSpecSnap(if (e.dflash) |*d| d else null, target, matched, s, "dflash context");
     }
 
-    fn restoreMtp(e: *const Entry, target: ?DflashTarget, matched: usize, s: mlx.mlx_stream) ?usize {
+    fn restoreMtp(e: *const Entry, target: ?DflashTarget, matched: usize, prompt_ids: []const u32, s: mlx.mlx_stream) ?usize {
+        if (!headRowAgrees(e.tokens, prompt_ids, matched)) return null;
         return restoreSpecSnap(if (e.mtp) |*m| m else null, target, matched, s, "mtp history");
     }
 
@@ -1011,8 +1017,10 @@ pub const HotPrefixCache = struct {
         matched: usize,
         s: mlx.mlx_stream,
         which: kv_disk_cache.SpecKind,
+        prompt_ids: []const u32,
     ) ?usize {
         const t = target orelse return null;
+        if (which == .mtp and !headRowAgrees(d.entries.items[idx].tokens, prompt_ids, matched)) return null;
         const loaded = d.loadSpecSnap(idx, which, t.cache.entries.len, t.cache.config) orelse return null;
         // restore() refcount-shares the arrays into the target, so the
         // transient snapshot is freed right after. A pre-v5 sidecar carries no head half, so a
@@ -2260,13 +2268,13 @@ pub const HotPrefixCache = struct {
                 // The donor identity and the raw match values ride along:
                 // without them a shallow restore is unattributable.
                 log.info("  [disk-cache] restored {d}/{d} tokens from SSD in {d}ms (entry e{d} ssm@{d}, prefix match {d}, media match {d})\n", .{ restored, prompt_ids.len, ms, d.entries.items[hm.idx].id, disk_cp, hm.usable, dm.usable });
-                const disk_mtp = diskRestoreSpec(d, hm.idx, mtp_target, restored, s, .mtp);
+                const disk_mtp = diskRestoreSpec(d, hm.idx, mtp_target, restored, s, .mtp, prompt_ids);
                 return .{
                     .matched = restored,
                     .full_match = false,
                     // The spec sidecar of the entry the TRUNK came from: `dm` ranks by raw
                     // length, `hm` by restorable checkpoint, so they routinely differ.
-                    .dflash_base = diskRestoreSpec(d, hm.idx, dflash_target, restored, s, .dflash),
+                    .dflash_base = diskRestoreSpec(d, hm.idx, dflash_target, restored, s, .dflash, prompt_ids),
                     .mtp_base = disk_mtp,
                     .slot_owned = true,
                 };
@@ -2296,11 +2304,11 @@ pub const HotPrefixCache = struct {
             target_moe_seq_offset.* = final_len;
             const ms = sw.read() / std.time.ns_per_ms;
             log.info("  [disk-cache] restored {d}/{d} tokens from SSD ({d} chunks) in {d}ms (entry e{d}, match {d})\n", .{ final_len, prompt_ids.len, d.chunks_loaded_last, ms, d.entries.items[dm.idx].id, dm.usable });
-            const disk_mtp = diskRestoreSpec(d, dm.idx, mtp_target, final_len, s, .mtp);
+            const disk_mtp = diskRestoreSpec(d, dm.idx, mtp_target, final_len, s, .mtp, prompt_ids);
             return .{
                 .matched = final_len,
                 .full_match = full_match,
-                .dflash_base = diskRestoreSpec(d, dm.idx, dflash_target, final_len, s, .dflash),
+                .dflash_base = diskRestoreSpec(d, dm.idx, dflash_target, final_len, s, .dflash, prompt_ids),
                 .mtp_base = disk_mtp,
                 .slot_owned = true,
             };
@@ -2490,7 +2498,7 @@ pub const HotPrefixCache = struct {
             .matched = matched,
             .full_match = full_match,
             .dflash_base = restoreDflash(e, dflash_target, matched, s),
-            .mtp_base = restoreMtp(e, mtp_target, matched, s),
+            .mtp_base = restoreMtp(e, mtp_target, matched, prompt_ids, s),
             .entry_id = e.id,
         };
         if (!full_reuse) {
@@ -5320,6 +5328,50 @@ test "prefix cache: MTP committed history round-trips, clamped; a history ending
     try testing.expectEqual(@as(?usize, null), res2.mtp_base);
     try testing.expectEqual(@as(usize, 0), mtp2.step);
     try testing.expectEqual(@as(usize, 7), base2); // untouched
+}
+
+test "prefix cache: a head history never adopts a row paired with the token a diverging prompt replaced" {
+    const s = mlx.gpuStream();
+    var toks: [64]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 5);
+
+    var trunk = try KVCache.init(testing.allocator, 2);
+    defer trunk.deinit();
+    try testFillCache(&trunk, s, 2, 64);
+    var hist = try KVCache.init(testing.allocator, 1);
+    defer hist.deinit();
+    try testFillCache(&hist, s, 1, 63);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    _ = try hc.commitWithSsm(&trunk, &toks, false, null, null, .{ .cache = &hist, .base_pos = 0 });
+
+    var diverged: [40]u32 = undefined;
+    @memcpy(diverged[0..32], toks[0..32]);
+    for (diverged[32..], 0..) |*t, i| t.* = @intCast(900 + i);
+    var dst = try KVCache.init(testing.allocator, 2);
+    defer dst.deinit();
+    var mtp_dst = try KVCache.init(testing.allocator, 1);
+    defer mtp_dst.deinit();
+    var moe_off: usize = 0;
+    var base: usize = 99;
+    const res = try hc.lookupAndRestore(&dst, &moe_off, null, s, &diverged, false, &.{}, null, .{ .cache = &mtp_dst, .base_pos = &base });
+    try testing.expectEqual(@as(usize, 32), res.matched);
+    try testing.expectEqual(@as(?usize, null), res.mtp_base);
+    try testing.expectEqual(@as(usize, 0), mtp_dst.step);
+
+    var extended: [40]u32 = undefined;
+    @memcpy(extended[0..32], toks[0..32]);
+    @memcpy(extended[32..], toks[32..40]);
+    var dst2 = try KVCache.init(testing.allocator, 2);
+    defer dst2.deinit();
+    var mtp2 = try KVCache.init(testing.allocator, 1);
+    defer mtp2.deinit();
+    var moe2: usize = 0;
+    var base2: usize = 99;
+    const res2 = try hc.lookupAndRestore(&dst2, &moe2, null, s, &extended, false, &.{}, null, .{ .cache = &mtp2, .base_pos = &base2 });
+    try testing.expectEqual(@as(?usize, 0), res2.mtp_base);
+    try testing.expectEqual(res2.matched, mtp2.step);
 }
 
 fn testWriteCacheLayer(cache: *KVCache, s: mlx.mlx_stream, layer: u32, written: u32, step: u32) !void {

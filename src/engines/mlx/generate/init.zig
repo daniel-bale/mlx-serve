@@ -80,6 +80,28 @@ fn finishGen(gen: Generator, options: InitOptions) Generator {
     return g;
 }
 
+pub fn requestKeyed(config: *const model_mod.ModelConfig, sampling: SamplingParams) bool {
+    return (config.rowExactDecode() or (env.on(.MLX_SERVE_KEYED_SAMPLING) and !sampling.shapesLogits())) and mlx.metalKernelsAvailable(); // the keyed sampler is a Metal kernel
+}
+
+pub fn drawsKeyed(sampling: SamplingParams) bool {
+    const think_sampled = sampling.think_bound != null and (sampling.thinking_temperature orelse 0) >= 0.01;
+    return sampling.temperature >= 0.01 or think_sampled;
+}
+
+pub fn keyedSampling(config: *const model_mod.ModelConfig, sampling: SamplingParams) bool {
+    return requestKeyed(config, sampling) and drawsKeyed(sampling);
+}
+
+test "drawsKeyed: a thought sampled above greedy draws even when the answer is greedy" {
+    var tb = @import("../../../sdk/request/forced.zig").ThinkBound{ .budget = 8, .opener_id = 1, .closer_id = 2, .forced = &.{2}, .in_think = true };
+    try std.testing.expect(!drawsKeyed(.{ .temperature = 0 }));
+    try std.testing.expect(!drawsKeyed(.{ .temperature = 0, .thinking_temperature = 0.8 }));
+    try std.testing.expect(drawsKeyed(.{ .temperature = 0, .thinking_temperature = 0.8, .think_bound = &tb }));
+    try std.testing.expect(drawsKeyed(.{ .temperature = 0.01 }));
+    try std.testing.expect(drawsKeyed(.{ .temperature = 0.8 }));
+}
+
 pub fn initWithOptions(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -105,7 +127,7 @@ pub fn initWithOptions(
         xfm.suppress_mask;
     // MLX_SERVE_KEYED_SAMPLING: every clean sampled request keyed, not only a row-exact trunk's; DSpark's stochastic
     // arm then takes the serial verdict (spec/dspark.zig `serialVerdict`).
-    sampling.keyed = (xfm.config.rowExactDecode() or (env.on(.MLX_SERVE_KEYED_SAMPLING) and !sampling.shapesLogits())) and mlx.metalKernelsAvailable(); // the keyed sampler is a Metal kernel
+    sampling.keyed = requestKeyed(&xfm.config, sampling);
     sampling.position_base = pickLookupPromptSource(prompt_ids, options_in.lookup_prompt).len;
     // Spec drafts and verify rows share the serial sampler's keys, so an
     // unseeded sampled request gets its own random seed.
@@ -366,6 +388,7 @@ pub fn initWithOptions(
     // freshly forwarded tail (`base_pos = ssm_cp_offset`) — sliding-
     // window semantics, same rule as the MTP history.
     const dflash_active = options.dflash_enabled and options.dflash != null;
+    if (dflash_active and options.dflash.?.dmtp != null and !mtp_active) return error.DmtpNeedsHead;
     var dflash_ctx: ?dflash_mod.DflashCtx = if (!dflash_active)
         null
     else if (options.dflash_ctx_restored) |restored| blk: {
@@ -1104,7 +1127,10 @@ pub fn initWithOptions(
         else
             .generic;
         const mtp_cap = @min(resolveMtpDepthCapForProfile(xfm.config.mtpDepth(options.mtp_depth), mtp_cost_profile), if (options.mtp) |h| h.maxDepth() else mtp_mod.MAX_DEPTH);
-        const dflash_bs: u32 = if (dflash_active)
+        const dmtp_round = dflash_active and mtp_active and options.dflash.?.dmtp != null;
+        const dflash_bs: u32 = if (dmtp_round)
+            options.dflash.?.config.block_size
+        else if (dflash_active)
             (if (options.dflash_block_size > 0) options.dflash_block_size else options.dflash.?.config.block_size)
         else if (options.dflash_block_size > 0)
             options.dflash_block_size
@@ -1152,7 +1178,8 @@ pub fn initWithOptions(
             .dflash = if (dflash_active) options.dflash else null,
             .dflash_ctx = dflash_ctx,
             .dflash_block_size = dflash_bs,
-            .dflash_pol = if (dflash_active and options.dflash_policy) .{ .plain = .seeded } else null,
+            .dflash_pol = if (dflash_active and options.dflash_policy and !dmtp_round) .{ .plain = .seeded } else null,
+            .dmtp_round = dmtp_round,
             .dflash_min_accepted_per_round = options.dflash_min_accepted_per_round,
             .mtp = if (mtp_active) options.mtp else null,
             .mtp_accept_graph = accept_route.graph,

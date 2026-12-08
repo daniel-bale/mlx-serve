@@ -18,6 +18,7 @@ const Tokenizer = tokenizer_mod.Tokenizer;
 const dflash_mod = @import("dflash/dflash.zig");
 const plugin_driver = @import("../plugin/driver.zig");
 const lilicorr_mod = @import("dflash/lilicorr.zig");
+const dmtp_round = @import("dmtp_round.zig");
 const testing = std.testing;
 const CommittedArgmax = @import("verify.zig").CommittedArgmax;
 const DFLASH_COPY_MATCH = @import("dflash_tree.zig").DFLASH_COPY_MATCH;
@@ -27,6 +28,8 @@ const Generator = @import("../generate/generator.zig").Generator;
 const MTP_EV_EMA_BETA = @import("mtp/depth.zig").MTP_EV_EMA_BETA;
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudget;
+const capAcceptedAtStop = @import("verify.zig").capAcceptedAtStop;
+const isEosId = @import("../../../sdk/request/stops.zig").isEosId;
 const dflashTraceEnabled = @import("mtp/trace.zig").dflashTraceEnabled;
 const dflashTreeNodes = @import("dflash_tree.zig").dflashTreeNodes;
 const filteredProbsBlock = @import("../sampling/spec_sampling.zig").filteredProbsBlock;
@@ -91,6 +94,17 @@ pub const DflashPol = struct {
     timing_watch: ?io_util.Stopwatch = null,
 };
 
+pub fn roundSamples(dmtp: bool, temperature: f32) bool {
+    return if (dmtp) temperature >= 0.01 else temperature > 0.01;
+}
+
+test "roundSamples: a DMTP round samples wherever the serial sampler does" {
+    try std.testing.expect(roundSamples(true, 0.01));
+    try std.testing.expect(!roundSamples(false, 0.01));
+    try std.testing.expect(!roundSamples(true, 0.009));
+    try std.testing.expect(roundSamples(false, 0.8));
+}
+
 /// DFlash block-drafter step. ONE assistant forward proposes
 /// `block_size - 1` drafts, conditioned on the trunk's cached
 /// target_layer_ids hiddens (the per-request `dflash_ctx`); the trunk
@@ -123,6 +137,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         self.unforwarded_tail = 1;
         self.done = true;
         self.finish_reason = "length";
+        if (self.dmtp_round) self.dmtp_stats.recordStandalone();
         return DrafterStepResult{ .tokens = tokens, .accepted_tokens = 0 };
     }
     // The kv term is the same physics for either block decoder (one
@@ -230,10 +245,24 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // guard is unaffected.
     // A row-exact trunk samples with the serial sampler's keys: drafts
     // drawn with the verify row's key, rows kept only while they match.
-    const serial = self.sampling.keyed and self.sampling.temperature > 0.01 and self.sampling.seed != null;
-    const stochastic = self.sampling.temperature > 0.01 and !serial;
+    const draws = roundSamples(self.dmtp_round, self.sampling.temperature);
+    const serial = self.sampling.keyed and draws and self.sampling.seed != null;
+    const stochastic = draws and !serial;
     // Prefix snapshots keep assistant K/V without the LiLiCorr anchor.
     // A plain round supplies a fresh committed row for the next draft.
+    if (self.dmtp_round) {
+        if (serial) return error.SpecDecodeUnsupported;
+        self.dflash_unobserved = true;
+        return try dmtp_round.run(self, allocator, .{
+            .stochastic = stochastic,
+            .anchor = t1,
+            .anchor_pos = anchor_pos,
+            .kv_step_snap = kv_step_snap,
+            .tracing = tracing,
+            .ph = &ph,
+            .watch = dflash_kv_watch,
+        });
+    }
     if (m_draft == 0 or (model.lilicorr != null and dctx.anchor.ctx == null))
         return try self.dflashPlainRound(allocator, t1, serial, stochastic);
     if (self.dflash_pol != null) if (try self.dflashCopyRound(allocator, t1, anchor_pos, kv_step_snap, serial, stochastic, tracing, &ph, dflash_kv_watch)) |res| return res;
@@ -591,6 +620,7 @@ pub const VerifyIn = struct {
     draft_ids: mlx.mlx_array,
     sel_path: ?*dflash_mod.SelectedPath,
     draft_q: mlx.mlx_array,
+    mtp_off0: ?usize = null,
 };
 
 /// Phases 2-4 of a DFlash round: verify `[t1, drafts]` with the layer taps, accept, roll back and commit.
@@ -646,7 +676,14 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     // back the recurrent state without re-forwarding (mirrors nextMtp).
     self.ctx.ple_defer = true;
     self.ctx.capture_ssm_seq = self.ctx.ssm_entries != null;
-    var verify_logits = xfm.forwardWith(&self.ctx, verify_input) catch |e| {
+    var head_hidden = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(head_hidden);
+    var verify_hidden_all = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(verify_hidden_all);
+    var verify_logits = (if (r.mtp_off0 != null)
+        xfm.forwardWithCaptureAll(&self.ctx, verify_input, &head_hidden, &verify_hidden_all)
+    else
+        xfm.forwardWith(&self.ctx, verify_input)) catch |e| {
         self.ctx.ple_defer = false;
         self.ctx.capture_ssm_seq = false;
         xfm.discardDeferredPle(&self.ctx);
@@ -752,6 +789,7 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
         defer _ = mlx.mlx_vector_array_free(eval_vec);
         _ = mlx.mlx_vector_array_append_value(eval_vec, draft_ids);
         if (pre_append) dctx.appendEvalArrays(eval_vec);
+        if (r.mtp_off0 != null) _ = mlx.mlx_vector_array_append_value(eval_vec, verify_hidden_all);
         if (batched_accept) |*bg| {
             _ = mlx.mlx_vector_array_append_value(eval_vec, bg.accept_p);
             if (bg.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, bg.accept_q);
@@ -804,14 +842,26 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     // and assistant-context commit so every representation of the turn —
     // returned tokens, generated_ids, usage, KV and DFlash context — ends
     // at exactly max_tokens.
+    const raw_accepted = accepted;
     accepted = capAcceptedForTokenBudget(
         accepted,
         self.completion_tokens,
         self.max_tokens,
     );
+    var phase_token: ?u32 = null;
+    if (r.mtp_off0 != null) {
+        accepted = capAcceptedAtStop(drafts, accepted, self.eos_token_ids);
+        if (self.thinkingTempBoundary(t1, drafts[0..accepted])) |idx| {
+            accepted = @intCast(idx);
+            phase_token = drafts[idx];
+        }
+        const ended = accepted > 0 and isEosId(drafts[accepted - 1], self.eos_token_ids);
+        self.dmtp_stats.record(m, raw_accepted, accepted - @intFromBool(ended));
+    }
     if (serial) self.sampling.draw = self.generated_ids.items.len + accepted + 2;
 
     const next_pending: u32 = blk: {
+        if (phase_token) |tok_id| break :blk tok_id;
         if (batched_accept) |*bg| {
             try mlx.check(mlx.mlx_array_eval(bg.corr_samples));
             const corr_data = mlx.mlx_array_data_int32(bg.corr_samples) orelse return error.MlxArrayDataNull;
@@ -901,6 +951,8 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
             try mlx.check(mlx.mlx_async_eval(eval_vec));
         }
     }
+
+    if (r.mtp_off0) |off0| try dmtp_round.commitHead(self, allocator, t1, drafts, accepted, verify_hidden_all, off0);
 
     const tokens = try allocator.alloc(u32, n_commit);
     tokens[0] = t1;

@@ -109,7 +109,7 @@ pub fn mtpDraftSamplingFor(target: SamplingParams, force_greedy: bool, draft_tem
 pub fn mtpDraftSampling(self: *const Generator, step: u32) SamplingParams {
     return mtpDraftSamplingFor(
         self.sampling,
-        self.mtp_serial_accept or mtpDraftGreedyAt(self.sampling, self.mtp_greedy_tail, step),
+        self.mtp_serial_accept or self.dmtp_round or mtpDraftGreedyAt(self.sampling, self.mtp_greedy_tail, step),
         mtpDraftTempFor(&self.xfm.config),
     );
 }

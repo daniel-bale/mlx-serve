@@ -233,6 +233,8 @@ pub const Generator = struct {
     dflash_attempted: u64 = 0,
     /// Round policy (`dflash_policy.zig`); null = the fixed block and the sticky yield gate.
     dflash_pol: ?DflashPol = null,
+    dmtp_round: bool = false,
+    dmtp_stats: @import("../spec/dmtp_stats.zig").DmtpStats = .{},
     /// Stats: rounds drafted from the context (no assistant forward), the tokens they proposed and the ones kept.
     dflash_copies: u64 = 0,
     /// Recall grafts: copy rounds whose draft came from the persistent record.
@@ -552,6 +554,8 @@ pub const Generator = struct {
     pub const dsparkArmFor = @import("../spec/dspark.zig").dsparkArmFor;
     pub const dsparkEnabled = @import("../spec/dspark.zig").dsparkEnabled;
     pub const initWithOptions = @import("init.zig").initWithOptions;
+    pub const requestKeyed = @import("init.zig").requestKeyed;
+    pub const keyedSampling = @import("init.zig").keyedSampling;
 
     /// Return the prefill's parked transients once, at the handover to decode.
     /// Shares `advanceStep`'s clock: a clear here is a clear, so the decode
@@ -762,6 +766,7 @@ pub const Generator = struct {
     pub const drainPipelineForSpec = @import("pipeline.zig").drainPipelineForSpec;
     pub const ForcedCommit = @import("pipeline.zig").ForcedCommit;
     pub const commitForcedTokens = @import("pipeline.zig").commitForcedTokens;
+    pub const specResumesAfterForced = @import("pipeline.zig").specResumesAfterForced;
     pub const PldStepResult = @import("../spec/pld.zig").PldStepResult;
     pub const nextDspark = @import("../spec/dspark.zig").nextDspark;
     pub const dsparkCopyStep = @import("../spec/dspark.zig").dsparkCopyStep;

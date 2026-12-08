@@ -43,6 +43,9 @@ const simd_qmm = @import("../../../../sdk/blocks/qmm/simd_qmm.zig");
 const lane_qmm = @import("../../../../sdk/blocks/qmm/lane_qmm.zig");
 const ane_mod = @import("../../../../sdk/ane/offload.zig");
 const lilicorr_mod = @import("lilicorr.zig");
+const MAX_ROUND_DRAFTS = @import("../mtp_head_ref.zig").MAX_ROUND_DRAFTS;
+const dmtp_config = @import("dmtp_config.zig");
+const dmtp_mod = @import("dmtp.zig");
 const qmatmulBits = @import("../../../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
 
 const Weights = model_mod.Weights;
@@ -116,6 +119,8 @@ pub const DflashConfig = struct {
     /// How a multi-stream (hyper-connection) target reduces its captured layers for this
     /// drafter: declared via `target_hidden_reduction` in the sidecar config.
     target_hidden_reduction: TargetHiddenReduction = .none,
+    dmtp: ?dmtp_config.Config = null,
+    rope_dims: u32 = 0,
     /// Bolt LiLiCorr head. Capture ids are the declared targets minus one:
     /// this engine stores a layer's output, and the head was trained on its input.
     lilicorr: bool = false,
@@ -140,6 +145,10 @@ pub const DflashConfig = struct {
     pub fn captureIds(self: *const DflashConfig) []const u32 {
         if (self.capture_ids.len != 0) return self.capture_ids;
         return self.target_layer_ids;
+    }
+
+    pub fn ropeDims(self: *const DflashConfig) u32 {
+        return if (self.rope_dims == 0) self.head_dim else self.rope_dims;
     }
 
     pub fn isDspark(self: *const DflashConfig) bool {
@@ -331,6 +340,7 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
     if (root.get("is_causal")) |ic| {
         if (ic == .bool) is_causal = ic.bool;
     }
+    const dmtp_features = if (contract.get("feature_source")) |v| v == .string and std.mem.eql(u8, v.string, "post_next_hc_mix") else false;
     var target_hidden_reduction: TargetHiddenReduction = .none;
     if (contract.get("target_hidden_reduction") orelse root.get("target_hidden_reduction")) |thr| {
         if (thr == .string) {
@@ -344,7 +354,7 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
         } else if (thr != .null) {
             return error.UnsupportedDflashCapture;
         }
-    } else if (is_causal) {
+    } else if (is_causal or dmtp_features) {
         target_hidden_reduction = .next_layer_mix;
     }
 
@@ -433,7 +443,10 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
         if (v == .bool and v.bool) swa_sinks = true;
     }
     const has_val_scale = if (contract.get("attention_value_scale")) |v| v != .null else false;
-    if (partial != 1.0 or swa_sinks or has_val_scale) return error.UnsupportedDflashAttention;
+    const dmtp = try dmtp_config.parse(contract, head_dim, declared_block);
+    if (dmtp != null and !env.on(.MLX_SERVE_DMTP)) return error.UnsupportedDflashAttention;
+    if (dmtp) |d| if (d.scored_slots + 1 > MAX_ROUND_DRAFTS) return error.UnsupportedDmtpContract;
+    if ((partial != 1.0 and dmtp == null) or swa_sinks or has_val_scale) return error.UnsupportedDflashAttention;
 
     const lt_val = root.get("layer_types") orelse return error.IncompleteDflashConfig;
     if (lt_val != .array or lt_val.array.items.len != num_layers) return error.LayerTypesLengthMismatch;
@@ -467,6 +480,8 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
         .output_multiplier = output_multiplier,
         .is_causal = is_causal,
         .target_hidden_reduction = target_hidden_reduction,
+        .dmtp = dmtp,
+        .rope_dims = if (dmtp) |d| d.rotary_dims else 0,
         .markov_rank = markov_rank,
         .rope_traditional = rope_traditional,
         .anchor_row_drafts = anchor_row_drafts,
@@ -719,7 +734,7 @@ pub const DflashLinear = struct {
         return .{ .w = out_w, .scales = out_s, .biases = out_b, .bits = self.bits, .group_size = self.group_size };
     }
 
-    fn appendEval(self: *const DflashLinear, vec: mlx.mlx_vector_array) void {
+    pub fn appendEval(self: *const DflashLinear, vec: mlx.mlx_vector_array) void {
         _ = mlx.mlx_vector_array_append_value(vec, self.w);
         if (!self.isQuantized()) return;
         _ = mlx.mlx_vector_array_append_value(vec, self.scales);
@@ -926,6 +941,8 @@ pub const DflashModel = struct {
     /// DFlash2 path selector — null on a v1 assistant.
     selector: ?Selector = null,
 
+    dmtp: ?dmtp_mod.Draft = null,
+
     /// DSpark Markov head — null unless the config declares `markov_rank`.
     markov: ?MarkovHead = null,
 
@@ -935,6 +952,7 @@ pub const DflashModel = struct {
     pub fn deinit(self: *DflashModel) void {
         const allocator = self.allocator;
         lane_qmm.release(@intFromPtr(self));
+        if (self.dmtp) |*d| d.deinit();
         if (self.selector) |*sel| sel.deinit();
         if (self.markov) |*mh| mh.deinit();
         if (self.lilicorr) |*hd| hd.deinit();
@@ -1209,7 +1227,14 @@ fn scalarAs(v: f32, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
 
 // ── Weight loading ──
 
-fn ownWeight(w: *const Weights, key: []const u8) !mlx.mlx_array {
+fn ownNorm(w: *const Weights, key: []const u8, zero_centered: bool, s: mlx.mlx_stream) !mlx.mlx_array {
+    const raw = try ownWeight(w, key);
+    if (!zero_centered) return raw;
+    defer _ = mlx.mlx_array_free(raw);
+    return dmtp_mod.foldZeroCentered(raw, s);
+}
+
+pub fn ownWeight(w: *const Weights, key: []const u8) !mlx.mlx_array {
     const arr = w.get(key) orelse {
         log.err("[dflash] MISSING WEIGHT: {s}\n", .{key});
         return error.MissingDflashWeight;
@@ -1242,7 +1267,7 @@ fn checkCodebook(arr: mlx.mlx_array, which: []const u8, rank: u32) !void {
 /// params are solved from the packed geometry, never assumed); a dense bf16
 /// weight is quantized to `bits` when the contraction dim allows it and
 /// pre-transposed for a plain matmul otherwise.
-fn loadLinear(
+pub fn loadLinear(
     w: *Weights,
     prefix: []const u8,
     in_features: u32,
@@ -1387,9 +1412,10 @@ pub fn loadDflashQuant(
     const zlab_names = weights.get("fc.weight") != null;
     var fc = try loadLinear(&weights, if (zlab_names) "fc" else "encoder.fc", fc_in, bits, s);
     errdefer fc.deinit();
-    const enc_norm = try ownWeight(&weights, if (zlab_names) "hidden_norm.weight" else "encoder.output_norm_enc.weight");
+    const hc_draft = cfg.dmtp != null;
+    const enc_norm = try ownNorm(&weights, if (zlab_names) "hidden_norm.weight" else "encoder.output_norm_enc.weight", hc_draft, s);
     errdefer _ = mlx.mlx_array_free(enc_norm);
-    const final_norm = try ownWeight(&weights, "norm.weight");
+    const final_norm = try ownNorm(&weights, if (hc_draft) "hc_mixer.hc_norm.weight" else "norm.weight", hc_draft, s);
     errdefer _ = mlx.mlx_array_free(final_norm);
 
     const layers = try allocator.alloc(DflashLayer, cfg.num_hidden_layers);
@@ -1405,12 +1431,12 @@ pub fn loadDflashQuant(
     while (li < cfg.num_hidden_layers) : (li += 1) {
         layers[li] = .{
             .layer_type = cfg.layer_types[li],
-            .input_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.input_layernorm.weight", .{li})),
-            .post_attn_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.post_attention_layernorm.weight", .{li})),
+            .input_norm = try ownNorm(&weights, if (hc_draft) try std.fmt.bufPrint(&key_buf, "layers.{d}.attn_hc.hc_norm.weight", .{li}) else try std.fmt.bufPrint(&key_buf, "layers.{d}.input_layernorm.weight", .{li}), hc_draft, s),
+            .post_attn_norm = try ownNorm(&weights, if (hc_draft) try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp_hc.hc_norm.weight", .{li}) else try std.fmt.bufPrint(&key_buf, "layers.{d}.post_attention_layernorm.weight", .{li}), hc_draft, s),
             .q = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.q_proj", .{li}), hidden, bits, s),
-            .q_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.q_norm.weight", .{li})),
+            .q_norm = try ownNorm(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.q_norm.weight", .{li}), hc_draft, s),
             .k = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.k_proj", .{li}), hidden, bits, s),
-            .k_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.k_norm.weight", .{li})),
+            .k_norm = try ownNorm(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.k_norm.weight", .{li}), hc_draft, s),
             .v = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.v_proj", .{li}), hidden, bits, s),
             .o = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.o_proj", .{li}), q_out, bits, s),
             .gate = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.gate_proj", .{li}), hidden, bits, s),
@@ -1456,6 +1482,10 @@ pub fn loadDflashQuant(
             layers[li].attn_sink = sink;
         }
     }
+
+    var dmtp_draft: ?dmtp_mod.Draft = null;
+    errdefer if (dmtp_draft) |*d| d.deinit();
+    if (cfg.dmtp) |dm| dmtp_draft = try dmtp_mod.load(allocator, &weights, dm, hidden, cfg.num_hidden_layers, bits, s);
 
     var selector: ?Selector = null;
     errdefer if (selector) |*sel| sel.deinit();
@@ -1512,6 +1542,7 @@ pub fn loadDflashQuant(
         _ = mlx.mlx_vector_array_append_value(eval_vec, enc_norm);
         _ = mlx.mlx_vector_array_append_value(eval_vec, final_norm);
         for (layers) |*lw| lw.appendEval(eval_vec);
+        if (dmtp_draft) |*d| dmtp_mod.appendEval(d, eval_vec);
         if (selector) |*sel| sel.appendEval(eval_vec);
         if (markov) |*mh| mh.appendEval(eval_vec);
         if (head) |*hd| hd.appendEval(eval_vec);
@@ -1554,6 +1585,7 @@ pub fn loadDflashQuant(
         .final_norm = final_norm,
         .own_lm_head = own_lm_head,
         .layers = layers,
+        .dmtp = dmtp_draft,
         .selector = selector,
         .markov = markov,
         .lilicorr = head,
@@ -1638,7 +1670,7 @@ inline fn rmsNormFn(x: mlx.mlx_array, w: mlx.mlx_array, eps: f32, s: mlx.mlx_str
 }
 
 /// silu(gate) * up.
-fn swiglu(gate: mlx.mlx_array, up: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+pub fn swiglu(gate: mlx.mlx_array, up: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
     var sig = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sig);
     try mlx.check(mlx.mlx_sigmoid(&sig, gate, s));
@@ -1657,6 +1689,7 @@ fn finishHeads(
     norm_w: mlx.mlx_array,
     n_heads: u32,
     head_dim: u32,
+    rope_dims: u32,
     eps: f32,
     theta: f32,
     rope_offset: usize,
@@ -1683,7 +1716,7 @@ fn finishHeads(
     try mlx.check(mlx.mlx_fast_rope(
         &roped,
         transposed,
-        @intCast(head_dim),
+        @intCast(rope_dims),
         rope_traditional,
         .{ .value = theta, .has_value = true },
         1.0,
@@ -1701,6 +1734,7 @@ fn projectHeads(
     norm_w: mlx.mlx_array,
     n_heads: u32,
     head_dim: u32,
+    rope_dims: u32,
     eps: f32,
     theta: f32,
     rope_offset: usize,
@@ -1710,7 +1744,7 @@ fn projectHeads(
 ) !mlx.mlx_array {
     const proj = try lin.apply(x, s);
     defer _ = mlx.mlx_array_free(proj);
-    return finishHeads(proj, norm_w, n_heads, head_dim, eps, theta, rope_offset, apply_rope, rope_traditional, s);
+    return finishHeads(proj, norm_w, n_heads, head_dim, rope_dims, eps, theta, rope_offset, apply_rope, rope_traditional, s);
 }
 
 /// Additive attention bias `[1, 1, q_len, kv_len]` for one assistant layer,
@@ -1721,7 +1755,7 @@ fn projectHeads(
 /// "bidirectional sliding" reduces to a back-window over context plus full
 /// visibility inside the block whenever `q_len <= window`). Full layers see
 /// everything → null.
-fn buildBlockMask(
+pub fn buildBlockMask(
     layer_type: LayerType,
     base_pos: usize,
     ctx_len: usize,
@@ -1978,7 +2012,7 @@ pub fn groupedDynConvOps(
     return flat;
 }
 
-const ConvPrep = struct {
+pub const ConvPrep = struct {
     hidden: mlx.mlx_array, // conv'd sublayer input
     finish_dyn: mlx.mlx_array, // [1, L, ksize, groups] — kernels for finish()
 };
@@ -1986,7 +2020,7 @@ const ConvPrep = struct {
 /// Reference `GroupedDynamicCausalConv.prepare`: project BOTH tap sets from
 /// the normed sublayer input (the finish kernels come from the INPUT, not the
 /// sublayer output), convolve with `base_kernel[0]`, hand the finish set back.
-fn convPrepare(
+pub fn convPrepare(
     conv: *const DynConv,
     normed: mlx.mlx_array, // [1, L, H]
     ksize: u32,
@@ -2028,7 +2062,7 @@ fn convPrepare(
 
 /// Reference `GroupedDynamicCausalConv.finish`: convolve the sublayer OUTPUT
 /// with `base_kernel[1]` + the finish kernels captured at prepare time.
-fn convFinish(
+pub fn convFinish(
     conv: *const DynConv,
     sub_out: mlx.mlx_array,
     finish_dyn: mlx.mlx_array,
@@ -2765,10 +2799,10 @@ pub fn appendContext(
             defer _ = mlx.mlx_array_free(v_raw);
             try mlx.check(mlx.mlx_slice(&k_raw, kv_all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, enc_len, kv_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             try mlx.check(mlx.mlx_slice(&v_raw, kv_all, &[_]c_int{ 0, 0, kv_dim }, 3, &[_]c_int{ 1, enc_len, 2 * kv_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-            k = try finishHeads(k_raw, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, first_pos, true, cfg.rope_traditional, s);
+            k = try finishHeads(k_raw, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.ropeDims(), cfg.rms_norm_eps, cfg.rope_theta, first_pos, true, cfg.rope_traditional, s);
             v = try finishHeadsNoNorm(v_raw, cfg.num_key_value_heads, cfg.head_dim, s);
         } else {
-            k = try projectHeads(enc, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, first_pos, true, cfg.rope_traditional, s);
+            k = try projectHeads(enc, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.ropeDims(), cfg.rms_norm_eps, cfg.rope_theta, first_pos, true, cfg.rope_traditional, s);
             v = try projectHeadsNoNorm(enc, &lw.v, cfg.num_key_value_heads, cfg.head_dim, s);
         }
         defer _ = mlx.mlx_array_free(k);
@@ -2857,6 +2891,7 @@ pub fn forwardBlock(
     noise_embeds: mlx.mlx_array,
     anchor_pos: usize,
 ) !mlx.mlx_array {
+    if (model.dmtp) |*d| return dmtp_mod.forwardBlock(model, d, ctx, noise_embeds, anchor_pos);
     const s = model.s;
     const cfg = &model.config;
     const q_len_c = mlx.getShape(noise_embeds)[1];
@@ -2921,12 +2956,12 @@ pub fn forwardBlock(
             try mlx.check(mlx.mlx_slice(&q_raw, qkv_all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, q_len_c, q_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             try mlx.check(mlx.mlx_slice(&k_raw, qkv_all, &[_]c_int{ 0, 0, q_dim }, 3, &[_]c_int{ 1, q_len_c, q_dim + kv_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             try mlx.check(mlx.mlx_slice(&v_raw, qkv_all, &[_]c_int{ 0, 0, q_dim + kv_dim }, 3, &[_]c_int{ 1, q_len_c, q_dim + 2 * kv_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-            q = try finishHeads(q_raw, lw.q_norm, cfg.num_attention_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, cfg.rope_traditional, s);
-            bk = try finishHeads(k_raw, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, cfg.rope_traditional, s);
+            q = try finishHeads(q_raw, lw.q_norm, cfg.num_attention_heads, cfg.head_dim, cfg.ropeDims(), cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, cfg.rope_traditional, s);
+            bk = try finishHeads(k_raw, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.ropeDims(), cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, cfg.rope_traditional, s);
             bv = try finishHeadsNoNorm(v_raw, cfg.num_key_value_heads, cfg.head_dim, s);
         } else {
-            q = try projectHeads(attn_in, &lw.q, lw.q_norm, cfg.num_attention_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, cfg.rope_traditional, s);
-            bk = try projectHeads(attn_in, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, cfg.rope_traditional, s);
+            q = try projectHeads(attn_in, &lw.q, lw.q_norm, cfg.num_attention_heads, cfg.head_dim, cfg.ropeDims(), cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, cfg.rope_traditional, s);
+            bk = try projectHeads(attn_in, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.ropeDims(), cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, cfg.rope_traditional, s);
             bv = try projectHeadsNoNorm(attn_in, &lw.v, cfg.num_key_value_heads, cfg.head_dim, s);
         }
         defer _ = mlx.mlx_array_free(q);

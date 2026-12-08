@@ -62,7 +62,7 @@ pub fn commitForcedTick(sch: *Scheduler, slot: *Slot, gen: *Generator, forced: [
         finishSlot(sch, slot, gen.finish_reason);
         return false;
     }
-    if (!r.dflash_synced and !try gen.mtpResumeAfterForced(slot.allocator)) {
+    if (!try gen.specResumesAfterForced(slot.allocator, r)) {
         gen.spec_disabled_runtime = true;
         gen.spec_disable_reason = reason;
     }

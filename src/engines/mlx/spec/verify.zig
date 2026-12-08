@@ -7,6 +7,7 @@ const Constraint = @import("../grammar/constraint.zig").Constraint;
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 const scalarLike = @import("../sampling/params.zig").scalarLike;
 const tokenStops = @import("../../../sdk/request/stops.zig").tokenStops;
+const isEosId = @import("../../../sdk/request/stops.zig").isEosId;
 
 
 /// A greedy spec-verify argmax whose entries are COMMITTED as next tokens.
@@ -78,6 +79,11 @@ pub fn capAcceptedForTokenBudget(accepted: u32, completion: u32, max_tokens: u32
     const remaining = max_tokens -| completion;
     if (remaining <= 1) return 0;
     return @min(accepted, remaining - 1);
+}
+
+pub fn capAcceptedAtStop(drafts: []const u32, accepted: u32, eos: []const u32) u32 {
+    for (drafts[0..accepted], 0..) |d, i| if (isEosId(d, eos)) return @intCast(i + 1);
+    return accepted;
 }
 
 /// Drafts a DSpark copy round takes from a context match, or 0 for the stage draft. The stage block
@@ -169,4 +175,13 @@ test "a block decoder's entry token stops the round before it drafts" {
     try testing.expect(!tokenStops(0, &eos, &pad));
     try testing.expect(!tokenStops(9, &eos, &pad));
     try testing.expectEqual(@as(u32, 0), pad);
+}
+
+test "capAcceptedAtStop: a stop inside the accepted prefix ends it, a stop past it or none leaves it" {
+    const eos = [_]u32{ 7, 9 };
+    try std.testing.expectEqual(@as(u32, 2), capAcceptedAtStop(&.{ 1, 7, 3, 4 }, 4, &eos));
+    try std.testing.expectEqual(@as(u32, 3), capAcceptedAtStop(&.{ 1, 2, 9, 4 }, 3, &eos));
+    try std.testing.expectEqual(@as(u32, 2), capAcceptedAtStop(&.{ 1, 2, 9, 4 }, 2, &eos));
+    try std.testing.expectEqual(@as(u32, 0), capAcceptedAtStop(&.{ 7, 2 }, 0, &eos));
+    try std.testing.expectEqual(@as(u32, 1), capAcceptedAtStop(&.{ 7, 2 }, 2, &eos));
 }

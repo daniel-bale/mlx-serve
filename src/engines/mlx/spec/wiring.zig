@@ -78,6 +78,26 @@ pub fn specInitWiring(
     };
 }
 
+pub const DmtpState = enum { engaged, no_draft, request_drafter_off, no_spec, request_mtp_off, no_head, keyed };
+
+pub fn dmtpState(has_dmtp: bool, drafter_on: bool, enable_mtp: bool, has_mtp: bool, spec_ok: bool, keyed: bool) DmtpState {
+    if (!has_dmtp) return .no_draft;
+    if (!drafter_on) return .request_drafter_off;
+    if (!spec_ok) return .no_spec;
+    if (!enable_mtp) return .request_mtp_off;
+    if (!has_mtp) return .no_head;
+    if (keyed) return .keyed;
+    return .engaged;
+}
+
+pub fn dmtpWiring(w: SpecInitWiring, state: DmtpState) SpecInitWiring {
+    if (state == .no_draft or state == .request_drafter_off) return w;
+    var out = w;
+    out.use_mtp = state == .engaged or state == .keyed;
+    out.use_dflash = state == .engaged;
+    return out;
+}
+
 /// Resolve the request-level switch shared by the classic external drafter
 /// and DFlash. Vision stays guarded by default: placeholder ids alone do not
 /// tell an external sidecar how to position image tokens. Muse and Nemotron
@@ -196,6 +216,28 @@ pub fn publishSpeculativeBlock(sch: *Scheduler, slot: *Slot, gen: *Generator, to
 }
 
 // ── tests ──
+
+test "dmtp wiring: the draft rides the head for greedy and sampled requests, and a request without the head or on a keyed sampler never drafts without it" {
+    const base = specInitWiring(false, false, false, true, true, true, false, true, true);
+    const engaged = dmtpWiring(base, dmtpState(true, true, true, true, true, false));
+    try testing.expect(engaged.use_dflash and engaged.use_mtp);
+    const keyed = dmtpWiring(base, dmtpState(true, true, true, true, true, true));
+    try testing.expect(!keyed.use_dflash and keyed.use_mtp);
+    const headless_state = dmtpState(true, true, true, false, true, false);
+    try testing.expectEqual(DmtpState.no_head, headless_state);
+    const headless = dmtpWiring(specInitWiring(false, false, false, true, false, true, false, true, true), headless_state);
+    try testing.expect(!headless.use_dflash and !headless.use_mtp);
+    const opted_out_state = dmtpState(true, true, false, true, true, false);
+    try testing.expectEqual(DmtpState.request_mtp_off, opted_out_state);
+    const opted_out = dmtpWiring(base, opted_out_state);
+    try testing.expect(!opted_out.use_dflash and !opted_out.use_mtp);
+    const no_drafter = specInitWiring(false, false, false, true, true, false, false, true, true);
+    const off = dmtpWiring(no_drafter, dmtpState(true, false, true, true, true, false));
+    try testing.expect(!off.use_dflash and off.use_mtp);
+    const plain = dmtpWiring(base, dmtpState(false, true, true, true, true, false));
+    try testing.expect(plain.use_dflash and !plain.use_mtp);
+    try testing.expectEqual(DmtpState.no_spec, dmtpState(true, true, true, true, false, false));
+}
 
 test "drafter admission: vision gate admits Muse DFlash without weakening Qwen M-RoPE" {
     const generic = ModelConfig{};

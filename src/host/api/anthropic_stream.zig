@@ -24,6 +24,7 @@ const http_server = @import("../http/server.zig");
 const Conn = @import("../http/conn.zig").Conn;
 const resolveKvAttnFlags = @import("request_options.zig").resolveKvAttnFlags;
 const mtpCapable = @import("request_options.zig").mtpCapable;
+const retainsHead = @import("request_options.zig").retainsHead;
 const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
 const decodeTokens = @import("tokenize.zig").decodeTokens;
 const countTextTokens = @import("tokenize.zig").countTextTokens;
@@ -130,8 +131,8 @@ pub fn handleAnthropicStreaming(
         .dflash = if (stream_mode == .drafter) lm.dflash else null,
         .drafter_block_size = lm.drafter_block_size,
         .allow_batch_mtp = allow_batch_mtp,
-        .enable_mtp = stream_mode == .mtp,
-        .mtp = if (stream_mode == .mtp) lm.mtp else null,
+        .enable_mtp = stream_mode == .mtp or retainsHead(lm, stream_mode == .drafter, enable_mtp),
+        .mtp = if (stream_mode == .mtp or retainsHead(lm, stream_mode == .drafter, enable_mtp)) lm.mtp else null,
         .mtp_depth = lm.mtp_depth,
         .pld_draft_len = http_server.serverState().server_config.default_pld_draft_len,
         .pld_key_len = http_server.serverState().server_config.default_pld_key_len,

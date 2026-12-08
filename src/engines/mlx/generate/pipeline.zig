@@ -176,6 +176,11 @@ pub const ForcedCommit = struct {
     dflash_synced: bool = false,
 };
 
+pub fn specResumesAfterForced(self: *Generator, allocator: std.mem.Allocator, r: ForcedCommit) !bool {
+    if (self.dmtp_round) return false;
+    return r.dflash_synced or try self.mtpResumeAfterForced(allocator);
+}
+
 /// Commit `forced` through the model as ONE multi-token forward, from any
 /// of the three inter-tick states (pipelined, spec exit, shim-seeded), and
 /// leave the generator in the shim-seeded state a regular `next()` reads.

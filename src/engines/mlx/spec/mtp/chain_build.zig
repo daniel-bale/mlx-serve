@@ -50,7 +50,7 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
             draft_sampling.temperature > 0.01,
             chain.conf_arrs != null and i < chain.plan.m_lo,
         );
-        const use_rerank = path != .full_logits;
+        const use_rerank = path != .full_logits or chain.keep_head_x;
         // `want_logits: bool` could not tell a rerank draft from a history
         // append: both skip the vocab projection, but the draft still needs
         // the vector that projection would have consumed.
@@ -99,6 +99,15 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
         errdefer {
             if (step_out.logits.ctx != null) _ = mlx.mlx_array_free(step_out.logits);
             _ = mlx.mlx_array_free(step_out.hidden_next);
+        }
+        if (chain.keep_head_x) {
+            if (chain.head_x) |old| _ = mlx.mlx_array_free(old);
+            chain.head_x = null;
+            if (step_out.rerank_x.ctx == null and head == .qwen4) return error.DmtpHeadInput;
+            var x = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_array_set(&x, if (step_out.rerank_x.ctx != null) step_out.rerank_x else step_out.hidden_next));
+            chain.head_x = x;
         }
         // A `.mixed` step that publishes `rerank_x` means `hidden_next` is
         // NOT what the lm_head consumes — on qwen4_exp it is the pre-mixer

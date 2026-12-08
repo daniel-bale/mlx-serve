@@ -41,6 +41,8 @@ const adaptiveChunkWidthFor = @import("scheduler/params.zig").adaptiveChunkWidth
 const Slot = @import("slot.zig").Slot;
 const dflashGateMinimum = @import("spec/dflash_gate.zig").dflashGateMinimum;
 const specInitWiring = @import("spec/wiring.zig").specInitWiring;
+const dmtpWiring = @import("spec/wiring.zig").dmtpWiring;
+const dmtpState = @import("spec/wiring.zig").dmtpState;
 const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
 const scheduler_mod = @import("scheduler.zig");
 const intree = @import("plugin/intree.zig");
@@ -251,7 +253,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         (intree.dsv4(slot.model.transformer.?) != null or intree.dsv41(slot.model.transformer.?) != null or plugin_driver.nativeDrafter(slot.model.transformer.?) != null);
     const module_spec_rollback = slot.model.transformer != null and
         slot.model.transformer.?.moduleStateSpecRollback();
-    const wiring = specInitWiring(
+    const spec_wiring = specInitWiring(
         owns_module_state,
         module_spec_rollback,
         has_native_draft,
@@ -262,6 +264,16 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         slot.dflash != null,
         slot.enable_pld,
     );
+    const dmtp_state = dmtpState(
+        slot.dflash != null and slot.dflash.?.dmtp != null,
+        slot.enable_drafter,
+        slot.enable_mtp,
+        slot.mtp != null,
+        !owns_module_state or module_spec_rollback,
+        generate_mod.Generator.keyedSampling(&slot.model.transformer.?.config, sampling),
+    );
+    const wiring = dmtpWiring(spec_wiring, dmtp_state);
+    if (dmtp_state != .no_draft) log.info("[dmtp] state={s}\n", .{@tagName(dmtp_state)});
     const use_mtp = wiring.use_mtp;
     const use_drafter = wiring.use_drafter;
     const use_dflash = wiring.use_dflash;

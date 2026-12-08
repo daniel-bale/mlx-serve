@@ -203,6 +203,8 @@ pub const MtpPreDraft = struct {
     lookup: bool = false,
     /// Set when step 0 consumed a padded history append: every draft step sits past its dead rows.
     place: ?HeadPlace = null,
+    keep_head_x: bool = false,
+    head_x: ?mlx.mlx_array = null,
 
     pub fn deinit(self: *MtpPreDraft, allocator: std.mem.Allocator) void {
         _ = mlx.mlx_array_free(self.t1_arr);
@@ -218,6 +220,7 @@ pub const MtpPreDraft = struct {
             allocator.free(slots);
         }
         if (self.h_chain) |h| _ = mlx.mlx_array_free(h);
+        if (self.head_x) |x| _ = mlx.mlx_array_free(x);
         allocator.free(self.drafts);
     }
 };
