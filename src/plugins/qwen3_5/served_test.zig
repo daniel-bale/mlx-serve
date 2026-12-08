@@ -28,6 +28,8 @@ const tree_mod = @import("../../engines/mlx/spec/tree.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const naxAvailable = @import("../../mlx/device.zig").naxAvailable;
 const dflash_mod = @import("../../engines/mlx/spec/dflash/dflash.zig");
+const dflash_tree = @import("../../engines/mlx/spec/dflash_tree.zig");
+const joint_tree = @import("../../engines/mlx/spec/joint_tree.zig");
 
 const testing = std.testing;
 const Array = mlx.mlx_array;
@@ -746,6 +748,159 @@ test "qwen3_5 served: trunk projections tiled in place for the lane give the leg
     try soloSteps(&p);
     for (p.shells()) |sh| try expectVerifyEqualsSerial(sh);
     try expectTree(&p, true);
+}
+
+fn greedyAt(g: *ops.Graph, logits: Array, row: usize) !i32 {
+    const v = ops.shape(logits)[ops.shape(logits).len - 1];
+    const r: c_int = @intCast(row);
+    const top = try g.argmax(try g.slice(logits, &.{ 0, r, 0 }, &.{ 1, r + 1, v }), -1, false);
+    try ops.eval(top);
+    var out: i32 = 0;
+    try mlx.check(mlx.mlx_array_item_int32(&out, top));
+    return out;
+}
+
+const STREAM = 14;
+
+const Serial = struct {
+    toks: [STREAM]i32 = undefined,
+    after: [STREAM - 1]Array = undefined,
+
+    fn run(sr: *Serial, g: *ops.Graph, x: *Transformer, prompt: Array) !void {
+        var lane: Lane = undefined;
+        try lane.init(x);
+        defer lane.deinit();
+        sr.toks[0] = try greedyAt(g, try g.adopt(try x.forwardWith(&lane.ctx, prompt)), @intCast(ops.shape(prompt)[1] - 1));
+        for (0..STREAM - 1) |i| {
+            sr.after[i] = try g.adopt(try x.forwardWith(&lane.ctx, try fixture.tokens(g, sr.toks[i .. i + 1])));
+            sr.toks[i + 1] = try greedyAt(g, sr.after[i], 0);
+        }
+    }
+};
+
+const Round = struct { accepted: u32, emitted: [dflash_tree.DFLASH_TREE_W]i32, pending: i32, rows: usize };
+
+fn jointRound(g: *ops.Graph, x: *Transformer, lane: *Lane, pending: i32, want_row0: Array, neural: []const i32, copy: []const u32, copy_rows: usize) !Round {
+    const s = fixture.stream();
+    var rows: joint_tree.Rows = .{};
+    _ = rows.push(-1, @intCast(pending));
+    var par: i32 = 0;
+    for (neural) |t| par = @intCast(rows.push(par, @intCast(t)));
+    _ = joint_tree.appendCopy(&rows, copy, copy_rows);
+    const w = rows.len;
+    var max_depth: i32 = 0;
+    for (rows.depth[0..w]) |d| max_depth = @max(max_depth, d);
+    const tree = tree_mod.specTreeFor(rows.parents[0..w], rows.depth[0..w], max_depth);
+    defer tree.deinit();
+    const anchor = lane.off;
+    var cv: [2]Array = undefined;
+    for (&cv) |*c| c.* = mlx.mlx_array_new();
+    defer for (cv) |c| {
+        _ = mlx.mlx_array_free(c);
+    };
+    var cl: CaptureLayers = .{ .ids = &.{ 0, 1 }, .out = &cv };
+    lane.ctx.capture_layers = &cl;
+    lane.ctx.capture_ssm_seq = true;
+    lane.ctx.tree = &tree;
+    lane.ctx.pipeline_build = 1;
+    const out = x.forwardWith(&lane.ctx, try fixture.tokens(g, rows.toks[0..w]));
+    lane.ctx.capture_layers = null;
+    lane.ctx.capture_ssm_seq = false;
+    lane.ctx.tree = null;
+    lane.ctx.pipeline_build = 0;
+    const logits = try g.adopt(try out);
+    const v = ops.shape(logits)[2];
+    try ops.expectBitEqual(try g.slice(logits, &.{ 0, 0, 0 }, &.{ 1, 1, v }), want_row0);
+
+    var ids_buf: [dflash_tree.DFLASH_TREE_W]i32 = undefined;
+    for (0..w) |r| ids_buf[r] = try greedyAt(g, logits, r);
+    var path_rows: [dflash_tree.DFLASH_TREE_W]u32 = undefined;
+    const accepted = dflash_tree.walkTree(rows.parents[0..w], rows.toks[0..w], ids_buf[0..w], &.{}, &path_rows);
+    const n_commit: usize = 1 + accepted;
+    var conv_rows: [3]i32 = undefined;
+    for (0..3) |i| {
+        const dd: i32 = @as(i32, @intCast(accepted)) - 2 + @as(i32, @intCast(i));
+        conv_rows[i] = if (dd < 0) dd + 3 else 3 + @as(i32, @intCast(path_rows[@intCast(dd)]));
+    }
+    var kept: [dflash_tree.DFLASH_TREE_W]i32 = undefined;
+    for (path_rows[0..n_commit], kept[0..n_commit]) |r, *k| k.* = @intCast(r);
+    const step = lane.kv.step;
+    try lane.kv.compactRows(anchor, path_rows[1..n_commit], s);
+    try lane.kv.truncate(anchor + n_commit, s);
+    lane.kv.step = step;
+    for (lane.ssm) |*e| {
+        try ssm_entry.ssmCommitTreePath(e, kept[0..n_commit], conv_rows, s);
+        ssm_entry.ssmFreeSpecCapture(e);
+    }
+    lane.off = anchor + n_commit;
+
+    var res: Round = .{ .accepted = accepted, .emitted = undefined, .pending = ids_buf[path_rows[accepted]], .rows = w };
+    for (path_rows[0..n_commit], res.emitted[0..n_commit]) |r, *e| e.* = rows.toks[r];
+    return res;
+}
+
+fn jointPasses(p: *Pair, copy_wins: bool, copy_rows: usize) !u32 {
+    const a = testing.allocator;
+    const x = &p.xfm;
+    try testing.expect(x.specTreeSupported());
+    var g = ops.Graph.init(a, fixture.stream());
+    defer g.deinit();
+    const prompt = try fixture.tokens(&g, &ids(19, 7));
+    var sr: Serial = .{};
+    try sr.run(&g, x, prompt);
+    const t = &sr.toks;
+
+    var lane: Lane = undefined;
+    try lane.init(x);
+    defer lane.deinit();
+    _ = try g.adopt(try x.forwardWith(&lane.ctx, prompt));
+    const wrong = struct {
+        fn of(tok: i32) i32 {
+            return @mod(tok + 1, 250);
+        }
+    }.of;
+
+    var pos: usize = 0;
+    var passes: u32 = 0;
+    while (pos < 5) : (passes += 1) {
+        var neural: [3]i32 = undefined;
+        var copy: [4]u32 = undefined;
+        var copy_len: usize = 0;
+        if (passes == 0 and copy_wins) {
+            neural[0..2].* = .{ t[1], wrong(t[2]) };
+            for (&copy, t[1..5]) |*c, tok| c.* = @intCast(tok);
+            copy_len = 4;
+        } else if (passes == 0) {
+            neural = .{ t[1], t[2], t[3] };
+            copy = .{ @intCast(t[1]), @intCast(wrong(t[2])), @intCast(wrong(t[3])), @intCast(wrong(t[4])) };
+            copy_len = 4;
+        } else neural = .{ t[pos + 1], t[pos + 2], t[pos + 3] };
+        const n_neural: usize = if (passes == 0 and copy_wins) 2 else 3;
+        const r = try jointRound(&g, x, &lane, t[pos], sr.after[pos], neural[0..n_neural], copy[0..copy_len], copy_rows);
+        try testing.expect(r.rows <= dflash_tree.DFLASH_TREE_W);
+        try testing.expectEqualSlices(i32, t[pos .. pos + r.accepted + 1], r.emitted[0 .. r.accepted + 1]);
+        try testing.expectEqual(t[pos + r.accepted + 1], r.pending);
+        pos += r.accepted + 1;
+    }
+    const next = try g.adopt(try x.forwardWith(&lane.ctx, try fixture.tokens(&g, t[pos .. pos + 1])));
+    try ops.expectBitEqual(next, sr.after[pos]);
+    return passes;
+}
+
+test "qwen3_5 served: a copied branch beside the neural nodes emits serial greedy's ids, pending id and next forward, and a winning copy saves a target pass" {
+    var p: Pair = undefined;
+    try openBound(&p, true, 0x5e0a);
+    defer p.close();
+    try testing.expectEqual(@as(u32, 2), try jointPasses(&p, true, 0));
+    try testing.expectEqual(@as(u32, 1), try jointPasses(&p, true, 3));
+}
+
+test "qwen3_5 served: a losing copied branch leaves the neural path's ids, pending id, next forward and target passes as they were" {
+    var p: Pair = undefined;
+    try openBound(&p, true, 0x5e0a);
+    defer p.close();
+    try testing.expectEqual(@as(u32, 2), try jointPasses(&p, false, 0));
+    try testing.expectEqual(@as(u32, 2), try jointPasses(&p, false, 3));
 }
 
 const lora = @import("../../sdk/weights/lora.zig");

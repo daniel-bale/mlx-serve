@@ -333,6 +333,7 @@ pub const vars = struct {
     pub const USERPROFILE: Var = .{ .kind = .public, .type = .text, .default = "unset", .owner = "sdk/util", .since = "-", .doc = "Windows: the HOME when HOME is unset" };
 
     // ── kill switches and opt-in arms ──
+    pub const MLX_SERVE_DFLASH_JOINT_COPY_ROWS: Var = .{ .kind = .kill, .type = .int, .default = "0: a backed copy is the round's whole chain, else the neural tree", .owner = "engines/mlx/spec", .since = "26.12.4", .doc = "dense DFlash2 tree rounds: rows the context copy takes beside the neural nodes where they stop agreeing (0 = the one-source selector)" };
     pub const DSV41_COPY_SIZE: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "engines/mlx/spec", .since = "26.11.3", .doc = "DeepSeek-V4.1 single-stream copy rounds verify the drafts their measured survival pays for (=0: every copied draft, as many as the match holds)" };
     pub const DSV41_TP_SUM: Var = .{ .kind = .kill, .type = .text, .default = "auto", .owner = "plugins/deepseek_v41", .since = "26.11.3", .doc = "DeepSeek-V4.1 tensor group sums: auto (activation dtype past a pair, a pair's rule otherwise), bf16 (at any size), f32 (a wider payload past a pair); any other value refuses the load; rank 0's value reaches the workers in its plan" };
     pub const MINIMAX_H3_GLUE_FUSED: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "plugins/minimax_h3", .since = "26.10.2", .doc = "H3 fused glue kernels (=0: the op chain)" };

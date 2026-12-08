@@ -238,6 +238,10 @@ pub const Generator = struct {
     /// Recall grafts: copy rounds whose draft came from the persistent record.
     dflash_recalls: u64 = 0,
     dflash_copy_drafted: u64 = 0,
+    dflash_joint_rounds: u64 = 0,
+    dflash_joint_rows: u64 = 0,
+    dflash_joint_displaced: u64 = 0,
+    dflash_joint_kept: u64 = 0,
     dflash_copy_accepted: u64 = 0,
     /// Stats: rounds that verified one row (no drafts), whether or not the assistant drafted for them.
     dflash_plain: u64 = 0,
