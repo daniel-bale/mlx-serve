@@ -579,16 +579,16 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             defer _ = mlx.mlx_array_free(row_map);
             try mlx.check(mlx.mlx_astype(&row_map, lhs_idx, .uint32, self.s));
             const clamp = swigluClampLimit(cfg.swiglu_limit, cfg.swiglu_clamp);
-            if (int8GateUpEligible(cfg, mw, gate_qp, up_qp, clamp, B * S)) {
+            const gate_bank = gqmm_int8.Bank{ .w = mw.switch_gate_w, .sc = mw.switch_gate_s, .bi = mw.switch_gate_b };
+            const up_bank = gqmm_int8.Bank{ .w = mw.switch_up_w, .sc = mw.switch_up_s, .bi = mw.switch_up_b };
+            if (int8GateUpEligible(cfg, mw, gate_qp, up_qp, clamp, B * S) and
+                gqmm_int8.preflight(.gate_up, x_flat, @intCast(cfg.num_experts), &.{ gate_bank, up_bank }, gate_qp.bits, gate_qp.group_size, self.s))
+            {
                 const xq = try gqmm_int8.quantize(x_flat, self.s);
                 defer xq.deinit();
-                mapped_gate = try gqmm_int8.sortedGather(.gate_up, xq, row_map, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, sorted_inds, D, gate_qp.bits, gate_qp.group_size, self.s);
-                if (mapped_gate != null) {
-                    mapped_up = try gqmm_int8.sortedGather(.gate_up, xq, row_map, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, sorted_inds, D, up_qp.bits, up_qp.group_size, self.s);
-                    if (mapped_up == null) {
-                        _ = mlx.mlx_array_free(mapped_gate.?);
-                        mapped_gate = null;
-                    }
+                if (try gqmm_int8.gateUp(xq, row_map, gate_bank, up_bank, sorted_inds, @intCast(cfg.num_experts), D, self.s)) |pair| {
+                    mapped_gate = pair[0];
+                    mapped_up = pair[1];
                 }
             }
             if (mapped_gate == null and swigluFusedEnabled() and cfg.hidden_act == .silu and clamp != null and
@@ -697,7 +697,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                 Once.logged = true;
                 log.info("[mtp-verify] paired expert down verify engaged (assignments={d})\n", .{total_inds});
             }
-        } else if (try int8Down(self, expert_act, mw, down_qp, sorted_inds, B * S)) |value| {
+        } else if (try int8Down(self, cfg, expert_act, mw, down_qp, sorted_inds, B * S, self.verifyFeatureEnabled(.routing, skip_shared, B, S))) |value| {
             _ = mlx.mlx_array_free(down_3d);
             down_3d = value;
         } else try gatherExpertMm(&down_3d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, sorted_inds, down_qp.bits, down_qp.group_size, down_qp.mode, true, self.s);
@@ -1337,9 +1337,12 @@ fn int8GateUpEligible(cfg: anytype, mw: *const MoeMlpWeights, gate_qp: QuantPara
         mw.gate_expert_scale.ctx == null and mw.up_expert_scale.ctx == null;
 }
 
-fn int8Down(self: *Trunk, act: mlx.mlx_array, mw: *const MoeMlpWeights, down_qp: QuantParams, sorted_inds: mlx.mlx_array, tokens: c_int) !?mlx.mlx_array {
-    if (!gqmm_int8.arms().down or tokens < INT8_MIN_TOKENS or down_qp.mode != .affine) return null;
+fn int8Down(self: *Trunk, cfg: anytype, act: mlx.mlx_array, mw: *const MoeMlpWeights, down_qp: QuantParams, sorted_inds: mlx.mlx_array, tokens: c_int, verify_rows: bool) !?mlx.mlx_array {
+    if (verify_rows or !gqmm_int8.arms().down or tokens < INT8_MIN_TOKENS or down_qp.mode != .affine) return null;
+    const bank = gqmm_int8.Bank{ .w = mw.switch_down_w, .sc = mw.switch_down_s, .bi = mw.switch_down_b };
+    const experts: c_int = @intCast(cfg.num_experts);
+    if (!gqmm_int8.preflight(.down, act, experts, &.{bank}, down_qp.bits, down_qp.group_size, self.s)) return null;
     const aq = try gqmm_int8.quantize(act, self.s);
     defer aq.deinit();
-    return gqmm_int8.sortedGather(.down, aq, null, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, sorted_inds, mlx.getShape(act)[1], down_qp.bits, down_qp.group_size, self.s);
+    return gqmm_int8.down(aq, bank, sorted_inds, experts, mlx.getShape(act)[mlx.getShape(act).len - 1], self.s);
 }

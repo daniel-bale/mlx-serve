@@ -24,8 +24,9 @@
   const short2 sc = BaseNAXFrag::get_coord();
   const short fm = sc.y;
   const short fn = sc.x;
-  const int r0 = row_start + sm + min(int(fm), max(rows, 1) - 1);
-  const int r1 = row_start + sm + min(int(fm) + 8, max(rows, 1) - 1);
+  const int base = rows > 0 ? row_start + sm : row_start;
+  const int r0 = base + min(int(fm), max(rows, 1) - 1);
+  const int r1 = base + min(int(fm) + 8, max(rows, 1) - 1);
 #if MAPPED
   const int64_t xr0 = int64_t(RMAP[r0]);
   const int64_t xr1 = int64_t(RMAP[r1]);
