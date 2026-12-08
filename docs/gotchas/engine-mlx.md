@@ -944,6 +944,11 @@ Defect: (null) MoE is ~60% of a verify row's marginal on M5, but a grouped-exper
 widths an expert run is 1-2 rows, and sorted `gather_qmm` is already near the expert-byte floor. The bytes are
 irreducible without cross-row expert overlap.
 
+The 8-bit Qwen4 rows arm (2-8 verify rows) is the same null: real DFlash routes carry 1.3-2.0 slots per distinct
+expert (S=3 17.9 of 24, S=5 21.2 of 40, S=8 32.1 of 64), and the fused rows kernels already run at 700-850 GB/s over the
+DISTINCT expert bytes, so cache serves the duplicate slots. Sharing a weight tile cannot cut DRAM traffic; upstream's
+grouped kernel (#1548) loses to rows at 8-bit B=2-4 and starts at 64 rows for 8-bit.
+
 ### A 6-bit n-gram table that read as noise (#305)
 Defect: a 6-bit `ngram_table.bin` dequantized to garbage. Cause: `dequantRow` assumed `32 / bits` elements per aligned
 word; `mx.quantize` packs densely, straddling words at 3/5/6 bits. Fix: a u64 window across the straddle. A
