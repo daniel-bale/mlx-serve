@@ -1,11 +1,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const mlx = @import("../../../mlx/ffi.zig");
-const ops = @import("../../../mlx/ops.zig");
 const kc = @import("../../testing/kernel_contract/root.zig");
 const host = @import("../../testing/kernel_contract/host.zig");
 const fa = @import("../mlp/fused_activations.zig");
 const gq = @import("grouped_qmv.zig");
+const parity = @import("../../testing/parity.zig");
 const moe_affine4 = @import("moe_affine4.zig");
 
 const spec = kc.spec;
@@ -126,9 +126,10 @@ const Route = struct {
         if (self.geometry(shape) == null) return false;
         const a = self.rig.a;
         self.shape = shape;
-        a.free(self.ids);
         const m = shape.rows * TOPK;
-        self.ids = try a.alloc(u32, m);
+        const ids = try a.alloc(u32, m);
+        a.free(self.ids);
+        self.ids = ids;
         var prng = std.Random.DefaultPrng.init(seed);
         const rng = prng.random();
         for (self.ids) |*v| v.* = rng.uintLessThan(u32, @intCast(self.e_max));
@@ -300,8 +301,9 @@ const GroupedProj = struct {
                     for (32..40) |j| b.codes[r * b.k + j] &= 1;
                     for (0..b.k / 2) |j| b.codes[r * b.k + b.k - 1 - j] = b.codes[r * b.k + j];
                 }
+                const words = try host.packAffine(a, b.codes, b.n, b.k, self.bits);
                 a.free(b.words);
-                b.words = try host.packAffine(a, b.codes, b.n, b.k, self.bits);
+                b.words = words;
             }
         }
 
@@ -673,4 +675,81 @@ test "kernel contract moe: grouped affine launches match wrappers and pass gates
     try checkChainedDrift(a, 8, 4, 64, 29);
     try checkChainedDrift(a, 8, 8, 64, 31);
     try checkChainedDrift(a, 64, 4, 64, 41);
+}
+
+fn routePrepareTwice(a: std.mem.Allocator) !void {
+    var r = Route.init(a, 256);
+    defer r.deinit();
+    const shape: Shape = .{ .rows = 2, .n = 1, .k = TOPK };
+    _ = try r.prepare(shape, .random, 1);
+    _ = try r.prepare(shape, .random, 2);
+}
+
+fn stressPrepare(a: std.mem.Allocator) !void {
+    var p = GroupedProj.init(a, .down, 4, 64);
+    defer p.deinit();
+    _ = try p.prepare(.{ .rows = 2, .n = 4, .k = 512 }, .stress, 3);
+}
+
+test "grouped contract: an allocation that fails in the route prepare or the stress repack frees nothing twice" {
+    if (!builtin.os.tag.isDarwin() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, routePrepareTwice, .{});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, stressPrepare, .{});
+}
+
+test "grouped contract: swapping two slots inside one row changes its reduction and fails the row comparison" {
+    if (!builtin.os.tag.isDarwin() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const s = mlx.gpuStream();
+    const rows = 2;
+    const h = 2048;
+    var down_host: [rows * TOPK * h]f32 = undefined;
+    for (0..rows * TOPK) |p| {
+        const v: f32 = switch (p) {
+            0 => 1,
+            1 => 9,
+            else => 4,
+        };
+        @memset(down_host[p * h ..][0..h], v);
+    }
+    var weights_host: [rows * TOPK]f32 = @splat(0);
+    weights_host[0] = 0.25;
+    weights_host[1] = 0.75;
+    var inverse_host: [rows * TOPK]u32 = undefined;
+    for (&inverse_host, 0..) |*v, i| v.* = @intCast(i);
+    var swapped_host = inverse_host;
+    swapped_host[0] = 1;
+    swapped_host[1] = 0;
+
+    const down_f32 = mlx.mlx_array_new_data(&down_host, &[_]c_int{ rows * TOPK, h }, 2, .float32);
+    defer _ = mlx.mlx_array_free(down_f32);
+    var down = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(down);
+    try mlx.check(mlx.mlx_astype(&down, down_f32, DT, s));
+    const weights_f32 = mlx.mlx_array_new_data(&weights_host, &[_]c_int{ rows, 1, TOPK }, 3, .float32);
+    defer _ = mlx.mlx_array_free(weights_f32);
+    var weights = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(weights);
+    try mlx.check(mlx.mlx_astype(&weights, weights_f32, DT, s));
+    const inverse = mlx.mlx_array_new_data(&inverse_host, &[_]c_int{rows * TOPK}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(inverse);
+    const swapped = mlx.mlx_array_new_data(&swapped_host, &[_]c_int{rows * TOPK}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(swapped);
+
+    const plain = (try @import("verify_kernels.zig").groupedExpertReduce(s, down, inverse, weights)) orelse return error.ReduceDeclined;
+    defer _ = mlx.mlx_array_free(plain);
+    const moved = (try @import("verify_kernels.zig").groupedExpertReduce(s, down, swapped, weights)) orelse return error.ReduceDeclined;
+    defer _ = mlx.mlx_array_free(moved);
+    try std.testing.expectEqualSlices(c_int, &.{ rows, 1, h }, mlx.getShape(plain));
+    const want = try parity.qwen4ReadF32(a, plain, s);
+    defer a.free(want);
+    const got = try parity.qwen4ReadF32(a, moved, s);
+    defer a.free(got);
+    try std.testing.expectEqual(@as(f32, 7), want[0]);
+    try std.testing.expectEqual(@as(f32, 3), got[0]);
+    try std.testing.expect(parity.rowsWithin(got, want, rows, 2e-3, 2e-2) != null);
+    var poisoned = try a.dupe(f32, want);
+    defer a.free(poisoned);
+    poisoned[5] = std.math.nan(f32);
+    try std.testing.expect(parity.rowsWithin(poisoned, want, rows, 2e-3, 2e-2) != null);
 }

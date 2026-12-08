@@ -42,7 +42,7 @@ const gatherExpertMm = @import("../../../sdk/blocks/moe/experts.zig").gatherExpe
 const gguf_kernels = @import("../../../sdk/quant/gguf/kernels.zig");
 const moeCudaFormat = gather_qmv_rows.moeCudaFormat;
 const moeDecodeDispatchArm = gather_qmv_rows.moeDecodeDispatchArm;
-const gatherQmvGateUpRows = gather_qmv_rows.gatherQmvGateUpRows;
+const gatherQmvGateUpRowsScaled = gather_qmv_rows.gatherQmvGateUpRowsScaled;
 const gatherQmvDownReduce = down_reduce.gatherQmvDownReduce;
 const gatherQmvDownReduceRows = down_reduce.gatherQmvDownReduceRows;
 const gatherQmvDownReduceRowsEligible = down_reduce.gatherQmvDownReduceRowsEligible;
@@ -1081,7 +1081,7 @@ pub fn moeDecodeGatherQmvRows(
     }
     if (!rows_ok) return false;
 
-    const act_3d = (try gatherQmvGateUpRows(
+    const act_3d = (try gatherQmvGateUpRowsScaled(
         self.s,
         x_2d,
         mw.switch_gate_w,
@@ -1094,7 +1094,10 @@ pub fn moeDecodeGatherQmvRows(
         gate_qp.bits,
         gate_qp.group_size,
         gate_qp.mode,
-        if (mw.gate_expert_scale.ctx != null) mw.gate_expert_scale else null,
+        .{
+            .gate = if (mw.gate_expert_scale.ctx != null) mw.gate_expert_scale else null,
+            .up = if (mw.up_expert_scale.ctx != null) mw.up_expert_scale else null,
+        },
     )) orelse return false;
     defer _ = mlx.mlx_array_free(act_3d);
     var scores_2d = mlx.mlx_array_new();

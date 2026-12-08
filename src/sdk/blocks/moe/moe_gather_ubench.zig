@@ -79,7 +79,7 @@ fn affineBank(rnd: std.Random, n: c_int, k: c_int, s: mlx.mlx_stream) !Bank {
 fn evalAll(outs: []const mlx.mlx_array) !void {
     const vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(vec);
-    for (outs) |o| _ = mlx.mlx_vector_array_append_value(vec, o);
+    for (outs) |o| try mlx.check(mlx.mlx_vector_array_append_value(vec, o));
     try mlx.check(mlx.mlx_eval(vec));
 }
 
@@ -721,20 +721,27 @@ const TrialWindow = struct {
     xs: [trial_layers]mlx.mlx_array,
     scores: [trial_layers]mlx.mlx_array,
     inds: [trial_layers]mlx.mlx_array,
-    built: usize = 0,
 
     fn init(rnd: std.Random, s: mlx.mlx_stream, rows: usize, ids: []const u32) !TrialWindow {
         var w: TrialWindow = .{ .rows = rows, .xs = undefined, .scores = undefined, .inds = undefined };
+        for (0..trial_layers) |l| {
+            w.xs[l] = mlx.mlx_array_new();
+            w.scores[l] = mlx.mlx_array_new();
+            w.inds[l] = mlx.mlx_array_new();
+        }
         errdefer w.deinit();
         const b: c_int = @intCast(rows);
         for (0..trial_layers) |l| {
-            w.xs[l] = try randUniformBf16(rnd, &.{ b, trial_hidden }, -1.0, 1.0, s);
-            w.scores[l] = randUniformBf16(rnd, &.{ b, 8 }, 0.05, 0.3, s) catch |e| {
-                _ = mlx.mlx_array_free(w.xs[l]);
-                return e;
-            };
-            w.inds[l] = mlx.mlx_array_new_data(ids[l * rows * 8 ..].ptr, &[_]c_int{ b, 8 }, 2, .uint32);
-            w.built = l + 1;
+            const x = try randUniformBf16(rnd, &.{ b, trial_hidden }, -1.0, 1.0, s);
+            _ = mlx.mlx_array_free(w.xs[l]);
+            w.xs[l] = x;
+            const sc = try randUniformBf16(rnd, &.{ b, 8 }, 0.05, 0.3, s);
+            _ = mlx.mlx_array_free(w.scores[l]);
+            w.scores[l] = sc;
+            const ind = mlx.mlx_array_new_data(ids[l * rows * 8 ..].ptr, &[_]c_int{ b, 8 }, 2, .uint32);
+            if (ind.ctx == null) return error.OutOfMemory;
+            _ = mlx.mlx_array_free(w.inds[l]);
+            w.inds[l] = ind;
         }
         try evalAll(&w.xs);
         try evalAll(&w.scores);
@@ -743,26 +750,17 @@ const TrialWindow = struct {
     }
 
     fn deinit(w: *TrialWindow) void {
-        for (0..w.built) |l| {
+        for (0..trial_layers) |l| {
             _ = mlx.mlx_array_free(w.xs[l]);
             _ = mlx.mlx_array_free(w.scores[l]);
             _ = mlx.mlx_array_free(w.inds[l]);
         }
-        w.built = 0;
     }
 };
 
 fn trialLayer(s: mlx.mlx_stream, arm: TrialArm, bank: TrialBank, x: mlx.mlx_array, inds: mlx.mlx_array, scores: mlx.mlx_array) !mlx.mlx_array {
-    const rows = mlx.getShape(x)[0];
     switch (arm) {
-        .grouped => {
-            const g3 = (try grouped_qmv.moeGrouped(s, x, inds, scores, bank.g.w, bank.g.sc, bank.g.bi, bank.u.w, bank.u.sc, bank.u.bi, bank.d.w, bank.d.sc, bank.d.bi, trial_bits, 64, .affine, trial_bits, 64, .affine)) orelse return error.GroupedDeclined;
-            defer _ = mlx.mlx_array_free(g3);
-            var out = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(out);
-            try mlx.check(mlx.mlx_reshape(&out, g3, &[_]c_int{ rows, trial_hidden }, 2, s));
-            return out;
-        },
+        .grouped => return (try grouped_qmv.moeGrouped(s, x, inds, scores, bank.g.w, bank.g.sc, bank.g.bi, bank.u.w, bank.u.sc, bank.u.bi, bank.d.w, bank.d.sc, bank.d.bi, trial_bits, 64, .affine, trial_bits, 64, .affine)) orelse error.GroupedDeclined,
         .rows => {
             const gu = (try gather_qmv_rows.gatherQmvGateUpRows(s, x, bank.g.w, bank.g.sc, bank.g.bi, bank.u.w, bank.u.sc, bank.u.bi, inds, trial_bits, 64, .affine, null)) orelse return error.RowsGuDeclined;
             defer _ = mlx.mlx_array_free(gu);
@@ -771,42 +769,72 @@ fn trialLayer(s: mlx.mlx_stream, arm: TrialArm, bank: TrialBank, x: mlx.mlx_arra
     }
 }
 
-fn trialPass(s: mlx.mlx_stream, arm: TrialArm, banks: []const TrialBank, w: *const TrialWindow) !void {
+fn depIds(s: mlx.mlx_stream, prev: mlx.mlx_array, ids: mlx.mlx_array, out: *mlx.mlx_array) !void {
+    var flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat);
+    var first = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(first);
+    var wide = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wide);
+    var mag = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mag);
+    var beyond = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(beyond);
+    var zero = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(zero);
+    const inf = mlx.mlx_array_new_float(std.math.inf(f32));
+    defer _ = mlx.mlx_array_free(inf);
+    try mlx.check(mlx.mlx_reshape(&flat, prev, &[_]c_int{-1}, 1, s));
+    try mlx.check(mlx.mlx_slice(&first, flat, &[_]c_int{0}, 1, &[_]c_int{1}, 1, &[_]c_int{1}, 1, s));
+    try mlx.check(mlx.mlx_astype(&wide, first, .float32, s));
+    try mlx.check(mlx.mlx_abs(&mag, wide, s));
+    try mlx.check(mlx.mlx_greater(&beyond, mag, inf, s));
+    try mlx.check(mlx.mlx_astype(&zero, beyond, .uint32, s));
+    try mlx.check(mlx.mlx_add(out, ids, zero, s));
+}
+
+fn trialPass(s: mlx.mlx_stream, arm: TrialArm, banks: []const TrialBank, w: *const TrialWindow, ids_check: ?[]const u32) !void {
     var prev = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(prev);
-    var have = false;
+    var dep: [trial_layers]mlx.mlx_array = undefined;
+    for (&dep) |*d| d.* = mlx.mlx_array_new();
+    defer for (dep) |d| {
+        _ = mlx.mlx_array_free(d);
+    };
     for (0..trial_layers) |l| {
-        var x = w.xs[l];
-        var sc = w.scores[l];
         var ind = w.inds[l];
-        var held: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
-        defer for (held) |a| {
-            _ = mlx.mlx_array_free(a);
-        };
-        if (have) {
-            const iv = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ x, sc, ind }, 3);
-            defer _ = mlx.mlx_vector_array_free(iv);
-            const dv = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{prev}, 1);
-            defer _ = mlx.mlx_vector_array_free(dv);
-            var ov = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(ov);
-            try mlx.check(mlx.mlx_depends(&ov, iv, dv));
-            for (0..3) |i| try mlx.check(mlx.mlx_vector_array_get(&held[i], ov, i));
-            x = held[0];
-            sc = held[1];
-            ind = held[2];
+        if (l > 0) {
+            try depIds(s, prev, w.inds[l], &dep[l]);
+            ind = dep[l];
         }
-        const out = try trialLayer(s, arm, banks[l % banks.len], x, ind, sc);
+        const out = try trialLayer(s, arm, banks[l % banks.len], w.xs[l], ind, w.scores[l]);
         _ = mlx.mlx_array_free(prev);
         prev = out;
-        have = true;
     }
     try mlx.check(mlx.mlx_array_eval(prev));
+    const ids = ids_check orelse return;
+    const per = w.rows * 8;
+    for (1..trial_layers) |l| {
+        try mlx.check(mlx.mlx_array_eval(dep[l]));
+        const got = mlx.mlx_array_data_uint32(dep[l]) orelse return error.DependencyIdsUnreadable;
+        if (!std.mem.eql(u32, got[0..per], ids[l * per ..][0..per])) return error.DependencyChangedIds;
+    }
+}
+
+fn trialDepOnly(s: mlx.mlx_stream, w: *const TrialWindow) !void {
+    var dep: [trial_layers]mlx.mlx_array = undefined;
+    for (&dep) |*d| d.* = mlx.mlx_array_new();
+    defer for (dep) |d| {
+        _ = mlx.mlx_array_free(d);
+    };
+    for (1..trial_layers) |l| try depIds(s, if (l == 1) w.inds[0] else dep[l - 1], w.inds[l], &dep[l]);
+    try mlx.check(mlx.mlx_array_eval(dep[trial_layers - 1]));
 }
 
 fn trialMedian(v: []f64) f64 {
     std.mem.sort(f64, v, {}, std.sort.asc(f64));
-    return v[v.len / 2];
+    const mid = v.len / 2;
+    return if (v.len % 2 == 0) (v[mid - 1] + v[mid]) / 2.0 else v[mid];
 }
 
 fn trialDistinctMean(tables: []const u32, rows: usize) f64 {
@@ -867,14 +895,16 @@ fn randomRoutes(gpa: std.mem.Allocator, rnd: std.Random, rows: usize) ![]u32 {
 
 fn checkWindow(gpa: std.mem.Allocator, s: mlx.mlx_stream, banks: []const TrialBank, w: *const TrialWindow, ids: []const u32) !void {
     const rows = w.rows;
+    inline for (.{ TrialArm.rows, TrialArm.grouped }) |arm| try trialPass(s, arm, banks, w, ids);
     for (0..trial_layers) |l| {
         const bank = banks[l % banks.len];
         const r = try trialLayer(s, .rows, bank, w.xs[l], w.inds[l], w.scores[l]);
         defer _ = mlx.mlx_array_free(r);
         const g = try trialLayer(s, .grouped, bank, w.xs[l], w.inds[l], w.scores[l]);
         defer _ = mlx.mlx_array_free(g);
-        try std.testing.expectEqual(rows * trial_hidden, mlx.mlx_array_size(r));
-        try std.testing.expectEqual(rows * trial_hidden, mlx.mlx_array_size(g));
+        const rows_c: c_int = @intCast(rows);
+        try std.testing.expectEqualSlices(c_int, &.{ rows_c, trial_hidden }, mlx.getShape(r));
+        try std.testing.expectEqualSlices(c_int, &.{ rows_c, 1, trial_hidden }, mlx.getShape(g));
         const want = try parity.qwen4ReadF32(gpa, r, s);
         defer gpa.free(want);
         const got = try parity.qwen4ReadF32(gpa, g, s);
@@ -888,7 +918,7 @@ fn checkWindow(gpa: std.mem.Allocator, s: mlx.mlx_stream, banks: []const TrialBa
             defer gpa.free(xs);
             const sc = try parity.qwen4ReadF32(gpa, w.scores[l], s);
             defer gpa.free(sc);
-            const truth = try grouped_qmv.hostRoutedMoe(gpa, s, xs, ids[l * rows * 8 ..][0 .. rows * 8], sc, bank.g, bank.u, bank.d, trial_bits, 64, rows, trial_hidden, trial_inter);
+            const truth = try grouped_qmv.hostRoutedMoe(gpa, s, xs, ids[l * rows * 8 ..][0 .. rows * 8], sc, bank.g, bank.u, bank.d, trial_bits, 64, rows, trial_hidden, trial_inter, .{});
             defer gpa.free(truth);
             for ([_][]const f32{ got, want }, [_][]const u8{ "grouped", "rows" }) |cand, name| {
                 if (parity.rowsWithin(cand, truth, rows, 2e-2, 4e-2)) |m| {
@@ -911,7 +941,7 @@ fn timeWindow(io: std.Io, s: mlx.mlx_stream, banks: []const TrialBank, w: *const
         var t: [2]f64 = undefined;
         for (order) |arm| {
             var sw = io_util.Stopwatch.init(io);
-            try trialPass(s, arm, banks, w);
+            try trialPass(s, arm, banks, w, null);
             t[@backingInt(arm)] = @as(f64, @floatFromInt(sw.read())) / 1000.0 / @as(f64, @floatFromInt(trial_layers));
         }
         if (rep >= trial_warm) {
@@ -931,6 +961,20 @@ fn timeWindow(io: std.Io, s: mlx.mlx_stream, banks: []const TrialBank, w: *const
     std.debug.print("[route-trial] {s} S={d} tables={d} distinct={d:.1}/{d} rows={d:.1} us/layer grouped={d:.1} us/layer delta_med={d:.1} (min {d:.1} max {d:.1}) ratio_med={d:.3} grouped_faster={d}/{d}\n", .{
         label, w.rows, trial_layers, distinct, w.rows * 8, rmed, gmed, dmed, d[0], d[reps - 1], rtmed, faster, reps,
     });
+    var dep_us: [trial_reps]f64 = undefined;
+    for (0..trial_warm + reps) |rep| {
+        var sw = io_util.Stopwatch.init(io);
+        try trialDepOnly(s, w);
+        if (rep >= trial_warm) dep_us[rep - trial_warm] = @as(f64, @floatFromInt(sw.read())) / 1000.0 / @as(f64, @floatFromInt(trial_layers));
+    }
+    std.debug.print("[route-trial-dep] {s} S={d} dependency_only={d:.1} us/layer (replay op in both arms)\n", .{ label, w.rows, trialMedian(dep_us[0..reps]) });
+}
+
+test "moe route trial: the median of an even sample is the mean of its two middle values" {
+    var v = [_]f64{ 4, 1, 3, 2 };
+    try std.testing.expectEqual(@as(f64, 2.5), trialMedian(&v));
+    var odd = [_]f64{ 9, 1, 5 };
+    try std.testing.expectEqual(@as(f64, 5), trialMedian(&odd));
 }
 
 test "moe route trial: a window parses whole, in range and row-distinct, and its distinct mean is exact" {

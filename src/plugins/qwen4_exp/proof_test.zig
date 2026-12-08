@@ -769,3 +769,144 @@ test "qwen4_exp plugin: DFlash next_layer_mix capture fills every slot including
         try testing.expectEqual(@as(f32, 0.0), try relErr(.{ .ctx = a_drop.ctx }, .{ .ctx = a_keep.ctx }));
     }
 }
+
+const grouped_qmv = @import("../../sdk/blocks/moe/grouped_qmv.zig");
+const gather_qmv = @import("../../sdk/blocks/moe/gather_qmv.zig");
+const gather_qmv_rows = @import("../../sdk/blocks/moe/gather_qmv_rows.zig");
+const down_reduce = @import("../../sdk/blocks/moe/down_reduce.zig");
+const parity = @import("../../sdk/testing/parity.zig");
+
+const RowsFallback = struct {
+    out: Array,
+    reduced: bool,
+    took: bool,
+};
+
+fn rowsFallback(t: *Trunk, x: Array, inds: Array, scores: Array, mw: *const @import("../../sdk/blocks/moe/weights.zig").MoeMlpWeights, down_bits: u32) !RowsFallback {
+    var r: RowsFallback = .{ .out = mlx.mlx_array_new(), .reduced = false, .took = false };
+    errdefer _ = mlx.mlx_array_free(r.out);
+    const q8 = .{ .mode = @import("../../sdk/quant/params.zig").QuantMode.affine, .bits = @as(u32, 8), .group_size = @as(u32, 64) };
+    const qd = .{ .mode = @import("../../sdk/quant/params.zig").QuantMode.affine, .bits = down_bits, .group_size = @as(u32, 64) };
+    r.took = try t.moeDecodeGatherQmvRows(&r.out, x, inds, scores, &r.reduced, mw, q8, q8, qd, 2048, 8, 1, 3);
+    return r;
+}
+
+test "qwen4_exp moe: the rows fallback applies an up-only expert scale and a 3-bit down leaves it to the sorted chain" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    gather_qmv.gqmv_gateup_override = true;
+    defer gather_qmv.gqmv_gateup_override = null;
+    down_reduce.downred_override = true;
+    defer down_reduce.downred_override = null;
+    gather_qmv_rows.moe_rows_fused_override = true;
+    defer gather_qmv_rows.moe_rows_fused_override = null;
+    defer grouped_qmv.setGroupedOverride(null);
+    defer grouped_qmv.setVerifyArmOverride(null);
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x0A5C);
+    const rnd = prng.random();
+
+    const g = try grouped_qmv.randBank(rnd, 256, 512, 2048, 8, 64, s);
+    defer g.deinit();
+    const u = try grouped_qmv.randBank(rnd, 256, 512, 2048, 8, 64, s);
+    defer u.deinit();
+    const d8 = try grouped_qmv.randBank(rnd, 256, 2048, 512, 8, 64, s);
+    defer d8.deinit();
+    const d3 = try grouped_qmv.randBank(rnd, 256, 2048, 512, 3, 64, s);
+    defer d3.deinit();
+
+    var up_host: [256]f32 = undefined;
+    for (&up_host, 0..) |*v, e| v.* = 0.25 + 0.25 * @as(f32, @floatFromInt(e % 9));
+    const up_f32 = mlx.mlx_array_new_data(&up_host, &[_]c_int{256}, 1, .float32);
+    defer _ = mlx.mlx_array_free(up_f32);
+    var up_scale = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(up_scale);
+    try mlx.check(mlx.mlx_astype(&up_scale, up_f32, .bfloat16, s));
+    const up_read = try parity.qwen4ReadF32(a, up_scale, s);
+    defer a.free(up_read);
+
+    const none: Array = .{ .ctx = null };
+    const base_mw: @import("../../sdk/blocks/moe/weights.zig").MoeMlpWeights = .{
+        .router_w = none,
+        .router_s = none,
+        .router_b = none,
+        .switch_gate_w = g.w,
+        .switch_gate_s = g.sc,
+        .switch_gate_b = g.bi,
+        .switch_up_w = u.w,
+        .switch_up_s = u.sc,
+        .switch_up_b = u.bi,
+        .switch_down_w = d8.w,
+        .switch_down_s = d8.sc,
+        .switch_down_b = d8.bi,
+        .shared_gate_w = none,
+        .shared_gate_s = none,
+        .shared_gate_b = none,
+        .shared_up_w = none,
+        .shared_up_s = none,
+        .shared_up_b = none,
+        .shared_down_w = none,
+        .shared_down_s = none,
+        .shared_down_b = none,
+    };
+    var scaled_mw = base_mw;
+    scaled_mw.up_expert_scale = up_scale;
+    var scaled3_mw = scaled_mw;
+    scaled3_mw.switch_down_w = d3.w;
+    scaled3_mw.switch_down_s = d3.sc;
+    scaled3_mw.switch_down_b = d3.bi;
+
+    var t: Trunk = undefined;
+    t.s = s;
+    t.config = .{};
+    t.config.hidden_act = .silu;
+
+    const x = try parity.testRandUniformBf16(rnd, &[_]c_int{ 1, 3, 2048 }, -1.0, 1.0, s);
+    defer _ = mlx.mlx_array_free(x);
+    const sc = try parity.testRandUniformBf16(rnd, &[_]c_int{ 1, 3, 8 }, 0.05, 0.3, s);
+    defer _ = mlx.mlx_array_free(sc);
+    var host_inds: [24]u32 = undefined;
+    for (0..3) |row| for (0..8) |k| {
+        host_inds[row * 8 + k] = @intCast((row * 37 + k * 29 + 5) % 256);
+    };
+    const inds = mlx.mlx_array_new_data(&host_inds, &[_]c_int{ 1, 3, 8 }, 3, .uint32);
+    defer _ = mlx.mlx_array_free(inds);
+
+    const xs = try parity.qwen4ReadF32(a, x, s);
+    defer a.free(xs);
+    const ss = try parity.qwen4ReadF32(a, sc, s);
+    defer a.free(ss);
+    const with_scale = try grouped_qmv.hostRoutedMoe(a, s, xs, &host_inds, ss, g, u, d8, 8, 64, 3, 2048, 512, .{ .up = up_read });
+    defer a.free(with_scale);
+    const without_scale = try grouped_qmv.hostRoutedMoe(a, s, xs, &host_inds, ss, g, u, d8, 8, 64, 3, 2048, 512, .{});
+    defer a.free(without_scale);
+    try testing.expect(parity.rowsWithin(without_scale, with_scale, 3, 2e-2, 4e-2) != null);
+
+    for ([_]bool{ false, true }) |armed| {
+        grouped_qmv.setVerifyArmOverride(armed);
+        grouped_qmv.setGroupedOverride(armed);
+
+        const before = gather_qmv_rows.moeStats().moe_grouped_layers;
+        const plain = try rowsFallback(&t, x, inds, sc, &base_mw, 8);
+        defer _ = mlx.mlx_array_free(plain.out);
+        try testing.expect(plain.took and plain.reduced);
+        try testing.expectEqual(@as(u32, @intFromBool(armed)), gather_qmv_rows.moeStats().moe_grouped_layers - before);
+        const plain_got = try parity.qwen4ReadF32(a, plain.out, s);
+        defer a.free(plain_got);
+        try testing.expect(parity.rowsWithin(plain_got, without_scale, 3, 2e-2, 4e-2) == null);
+
+        const before_scaled = gather_qmv_rows.moeStats().moe_grouped_layers;
+        const scaled_run = try rowsFallback(&t, x, inds, sc, &scaled_mw, 8);
+        defer _ = mlx.mlx_array_free(scaled_run.out);
+        try testing.expect(scaled_run.took and scaled_run.reduced);
+        try testing.expectEqual(before_scaled, gather_qmv_rows.moeStats().moe_grouped_layers);
+        const scaled_got = try parity.qwen4ReadF32(a, scaled_run.out, s);
+        defer a.free(scaled_got);
+        try testing.expect(parity.rowsWithin(scaled_got, with_scale, 3, 2e-2, 4e-2) == null);
+        try testing.expect(parity.rowsWithin(scaled_got, without_scale, 3, 2e-2, 4e-2) != null);
+
+        const sorted = try rowsFallback(&t, x, inds, sc, &scaled3_mw, 3);
+        defer _ = mlx.mlx_array_free(sorted.out);
+        try testing.expect(!sorted.took and !sorted.reduced);
+    }
+}
