@@ -124,16 +124,16 @@ fn writeLayer(p: *Pack, comptime L: []const u8, li: usize, full: bool, with_ple:
         try p.proj(L ++ ".mlp.down_proj", .{li}, &.{}, hidden, dense_inter, 0.1);
         return;
     }
-    try p.t.rand(L ++ ".mlp.gate.weight", .{li}, &.{ experts, hidden }, .BF16, 0.1);
+    try p.t.rand(L ++ ".mlp.gate.weight", .{li}, &.{ opts.experts, hidden }, .BF16, 0.1);
     try p.t.rand(L ++ ".mlp.shared_expert_gate.weight", .{li}, &.{ 1, hidden }, .BF16, 0.1);
     try p.proj(L ++ ".mlp.shared_expert.gate_proj", .{li}, &.{}, shared, hidden, 0.1);
     try p.proj(L ++ ".mlp.shared_expert.up_proj", .{li}, &.{}, shared, hidden, 0.1);
     try p.proj(L ++ ".mlp.shared_expert.down_proj", .{li}, &.{}, hidden, shared, 0.1);
-    try p.proj(L ++ ".mlp.switch_mlp.gate_proj", .{li}, &.{experts}, inter, hidden, 0.1);
-    try p.proj(L ++ ".mlp.switch_mlp.up_proj", .{li}, &.{experts}, inter, hidden, 0.1);
-    try p.proj(L ++ ".mlp.switch_mlp.down_proj", .{li}, &.{experts}, hidden, inter, 0.1);
-    if (opts.expert_scale) |v| try p.t.fill(L ++ ".mlp.switch_mlp.expert_scale", .{li}, &.{experts}, .BF16, v);
-    if (opts.gate_expert_scale) |v| try p.t.fill(L ++ ".mlp.switch_mlp.gate_proj.expert_scale", .{li}, &.{experts}, .BF16, v);
+    try p.proj(L ++ ".mlp.switch_mlp.gate_proj", .{li}, &.{opts.experts}, inter, hidden, 0.1);
+    try p.proj(L ++ ".mlp.switch_mlp.up_proj", .{li}, &.{opts.experts}, inter, hidden, 0.1);
+    try p.proj(L ++ ".mlp.switch_mlp.down_proj", .{li}, &.{opts.experts}, hidden, inter, 0.1);
+    if (opts.expert_scale) |v| try p.t.fill(L ++ ".mlp.switch_mlp.expert_scale", .{li}, &.{opts.experts}, .BF16, v);
+    if (opts.gate_expert_scale) |v| try p.t.fill(L ++ ".mlp.switch_mlp.gate_proj.expert_scale", .{li}, &.{opts.experts}, .BF16, v);
     if (with_ple) {
         try p.t.rand(L ++ ".ple.conv1d.weight", .{li}, &.{ hc * hidden, 4, 1 }, .BF16, 0.3);
         try p.proj(L ++ ".ple.key_proj", .{li}, &.{}, hc * hidden, ple_dim, 0.1);
@@ -160,6 +160,9 @@ pub const Opts = struct {
     gate_expert_scale: ?f32 = null,
     /// Dense Qwen4 (`dense_config_json`): a dense MLP on every layer and the head, no PLE, no n-gram table.
     dense: bool = false,
+    /// Routed experts and the config's `num_experts_per_tok` (256 / 8 is the served Qwen4-35B-A3B routing).
+    experts: u64 = experts,
+    top_k: u32 = 2,
 };
 
 /// The image placeholder of a `vision` pack.
@@ -184,6 +187,11 @@ pub fn filesWith(a: std.mem.Allocator, seed: u64, precision: Precision, opts: Op
     try p.hcBlock(M ++ ".hyper_connection_mixer", .{}, false);
     try writeLayer(&p, M ++ ".layers.{d}", 0, true, false, opts);
     var cfg: []const u8 = if (opts.dense) dense_config_json else config_json;
+    if (opts.experts != experts or opts.top_k != 2) {
+        const was = std.fmt.comptimePrint("\"num_experts\":{d},\n \"num_experts_per_tok\":2", .{experts});
+        if (std.mem.indexOf(u8, cfg, was) == null) return error.FixtureConfigShape;
+        cfg = try std.mem.replaceOwned(u8, a, cfg, was, try std.fmt.allocPrint(a, "\"num_experts\":{d},\"num_experts_per_tok\":{d}", .{ opts.experts, opts.top_k }));
+    }
     if (opts.vision) {
         const rope = try std.mem.replaceOwned(u8, a, cfg, "\"partial_rotary_factor\":0.25}", "\"partial_rotary_factor\":0.25,\"mrope_section\":[2,1,1],\"mrope_interleaved\":true}");
         cfg = try std.mem.concat(a, u8, &.{ "{\"image_token_id\":120,\"video_token_id\":123,\"vision_start_token_id\":121,\"vision_end_token_id\":122,\"vision_config\":{\"depth\":2,\"hidden_size\":32,\"num_heads\":2,\"intermediate_size\":64,\"patch_size\":16,\"out_hidden_size\":64},", rope[1..] });

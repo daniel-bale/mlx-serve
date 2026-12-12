@@ -1172,6 +1172,10 @@ pub fn main(init: std.process.Init) !void {
             setArgEnv(.MLX_SERVE_MOE_TOPK_NORM_CALIBRATION, args[i]);
         } else if (std.mem.eql(u8, args[i], "--moe-topk-norm-check") and i + 1 < args.len) {
             i += 1;
+            _ = std.fmt.parseInt(u32, args[i], 10) catch {
+                log.err("--moe-topk-norm-check: expected a count (u32), got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
             setArgEnv(.MLX_SERVE_MOE_TOPK_NORM_CHECK, args[i]);
         } else if (std.mem.eql(u8, args[i], "--decode-attn-quant")) {
             @import("sdk/blocks/attention/decode_attn_quant.zig").cli().decode_attn_quant_flag = true;

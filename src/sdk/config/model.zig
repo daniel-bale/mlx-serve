@@ -1788,6 +1788,10 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
         return stamped(plugin_config.adapted(b), &per_model);
     };
     errdefer config.deinit(allocator);
+    // Qwen4 serves the routed top-k its plugin resolved (`--moe-top-k`): the prefill bills and chunk choice read it.
+    if (binding) |b| if (config.isQwen4() and b.parsed.shell.num_experts_per_tok != 0) {
+        config.num_experts_per_tok = b.parsed.shell.num_experts_per_tok;
+    };
     if (config.isDsv41()) config.pack_dir = try allocator.dupe(u8, model_dir);
     // Its outside plugin reads no vision tower.
     if (config.isGlm5() and declaresExpertStreaming(allocator, scoped)) {

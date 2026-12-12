@@ -446,19 +446,36 @@ pub fn tokenAlpha(logits: mlx.mlx_array, inds: mlx.mlx_array, k_train: c_int, s:
     return alpha;
 }
 
-/// `norm_scores * alpha`, in `norm_scores`' dtype (the product taken in f32, one rounding).
+/// The calibrated routed weights, `norm_scores * alpha` = `p_i / mass(top-k_train)`, taken from f32 probabilities at
+/// the selected `inds` and cast once to `norm_scores`' dtype: the router's bf16-rounded renormalization is not reused,
+/// so the weights sum to alpha within one rounding per weight.
 pub fn calibrateTokenAlpha(logits: mlx.mlx_array, inds: mlx.mlx_array, norm_scores: mlx.mlx_array, k_train: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
-    const alpha = try tokenAlpha(logits, inds, k_train, s);
-    defer _ = mlx.mlx_array_free(alpha);
-    var wf = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(wf);
-    try mlx.check(mlx.mlx_astype(&wf, norm_scores, .float32, s));
-    var prod = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(prod);
-    try mlx.check(mlx.mlx_multiply(&prod, wf, alpha, s));
+    var lf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lf);
+    try mlx.check(mlx.mlx_astype(&lf, logits, .float32, s));
+    var probs = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(probs);
+    try mlx.check(mlx.mlx_softmax_axis(&probs, lf, -1, true, s));
+    var sel = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sel);
+    try mlx.check(mlx.mlx_take_along_axis(&sel, probs, inds, -1, s));
+    var top_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(top_t);
+    try mlx.check(mlx.mlx_topk_axis(&top_t, probs, k_train, -1, s));
+    var mass_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mass_t);
+    try mlx.check(mlx.mlx_sum_axis(&mass_t, top_t, -1, true, s));
+    const eps = mlx.mlx_array_new_float(1e-8);
+    defer _ = mlx.mlx_array_free(eps);
+    var den = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(den);
+    try mlx.check(mlx.mlx_maximum(&den, mass_t, eps, s));
+    var w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w);
+    try mlx.check(mlx.mlx_divide(&w, sel, den, s));
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_astype(&out, prod, mlx.mlx_array_dtype(norm_scores), s));
+    try mlx.check(mlx.mlx_astype(&out, w, mlx.mlx_array_dtype(norm_scores), s));
     return out;
 }
 
@@ -677,7 +694,7 @@ test "hy3RoutingChain route_norm=false keeps raw sigmoid weights (scaled only)" 
 }
 
 fn cpuAlpha(row: []const f32, r: usize, k_train: usize) f64 {
-    var buf: [64]f64 = undefined;
+    var buf: [256]f64 = undefined;
     var mx: f64 = -std.math.inf(f64);
     for (row) |v| mx = @max(mx, v);
     var z: f64 = 0;
@@ -760,3 +777,34 @@ test "token_alpha: bf16 routed weights stay bf16 and sum to alpha within bf16 ro
     try testing.expectApproxEqAbs(try firstF32(alpha, s), try firstF32(sum, s), 2e-2);
     try testing.expect(try firstF32(alpha, s) > 1.0);
 }
+
+test "token_alpha: the fused bf16 router's renormalization drift does not reach the calibrated sum (r=16, k_train=8)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    // One dominant expert, 15 at -6.25, 240 at -30: a bf16 running sum drops the small terms, so the router's
+    // renormalized weights sum ~3% above 1.
+    var data: [256]f32 = undefined;
+    data[0] = 0;
+    for (data[1..16]) |*v| v.* = -6.25;
+    for (data[16..]) |*v| v.* = -30;
+    const lf = mlx.mlx_array_new_data(&data, &[_]c_int{ 1, 256 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(lf);
+    var logits = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(logits);
+    try mlx.check(mlx.mlx_astype(&logits, lf, .bfloat16, s));
+    const routed = (try moeRouterTopK(s, logits, .{ .ctx = null }, 16, .softmax, true, 1.0, .bfloat16, 0, 0, null)) orelse try moeRoutingChain(logits, 16, s);
+    defer _ = mlx.mlx_array_free(routed.inds);
+    defer _ = mlx.mlx_array_free(routed.norm_scores);
+    const cal = try calibrateTokenAlpha(logits, routed.inds, routed.norm_scores, 8, s);
+    defer _ = mlx.mlx_array_free(cal);
+    var cf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cf);
+    try mlx.check(mlx.mlx_astype(&cf, cal, .float32, s));
+    var sum = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum);
+    try mlx.check(mlx.mlx_sum_axis(&sum, cf, -1, true, s));
+    const want = cpuAlpha(&data, 16, 8);
+    try testing.expectApproxEqAbs(@as(f64, 1.01524), want, 1e-4);
+    try testing.expectApproxEqAbs(want, @as(f64, try firstF32(sum, s)), 4e-3 * want);
+}
+

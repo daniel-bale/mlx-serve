@@ -1272,8 +1272,18 @@ fn samePlannedStages(planned: Shard, wants: bool) !void {
 /// load the split is chosen and the worker told to load its part; reloads reuse it.
 pub const Part = union(enum) { span: LayerSpan, shard: Shard, remote: LayerSpan };
 
+/// `--moe-top-k` / `--moe-topk-norm-calibration` are not carried to workers (their trunks route as the checkpoint
+/// does), so a split model would route two ways: refused by name on either side.
+fn refuseMoeRoutingOverride() !void {
+    const want = @import("../../../sdk/blocks/moe/topk_calibration.zig").Settings.fromEnv();
+    if (want.top_k == 0 and want.calibration == .none) return;
+    log.err("[dist] --moe-top-k / --moe-topk-norm-calibration are not supported on a cluster split; serve without them\n", .{});
+    return error.DistMoeRoutingOverride;
+}
+
 pub fn planFor(model_dir: []const u8, config: *const model_mod.ModelConfig) !?Part {
     if (!serves(model_dir)) return null;
+    try refuseMoeRoutingOverride();
     const p = try join();
     if (p.planned) {
         try p.samePlannedCopy(model_dir);
@@ -2840,6 +2850,7 @@ const Loaded = struct {
 
 fn load(io: std.Io, allocator: std.mem.Allocator, dir: []const u8, config: *model_mod.ModelConfig, mode: Mode, span: LayerSpan) !Loaded {
     if (!config.isQwen4()) return error.DistArchUnsupported;
+    try refuseMoeRoutingOverride();
     switch (mode) {
         .pipeline => try config.applyLayerSpan(span),
         .tensor => try config.applyShard(.{ .rank = 1, .size = 2 }),
@@ -4346,4 +4357,18 @@ test "dist N-rank: ModelTable.dist plugin supports pipeline across 2, 4, 8 Macs 
     table.dist = null;
     try std.testing.expect(!pluginHasDist(&cfg) and !supportsPipeline(&cfg));
     try std.testing.expectEqual(whole, shareForRanks(g4, &cfg, whole, &.{ 256_000, 256_000, 256_000, 256_000 }));
+}
+
+test "token_alpha: a routed top-k override or calibration is refused on a cluster split" {
+    try refuseMoeRoutingOverride();
+    {
+        const o = env.override(.MLX_SERVE_MOE_TOP_K, "16");
+        defer o.restore();
+        try std.testing.expectError(error.DistMoeRoutingOverride, refuseMoeRoutingOverride());
+    }
+    {
+        const o = env.override(.MLX_SERVE_MOE_TOPK_NORM_CALIBRATION, "token_alpha");
+        defer o.restore();
+        try std.testing.expectError(error.DistMoeRoutingOverride, refuseMoeRoutingOverride());
+    }
 }
