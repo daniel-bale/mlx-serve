@@ -26,6 +26,7 @@ pub fn toModelConfig(a: std.mem.Allocator, c: *const Config, dir: ?[]const u8) !
         @field(m, name) = convert(@TypeOf(@field(m, name)), @field(c, name));
     }
     m.model_type = "qwen4_exp";
+    m.moe_checkpoint_top_k = if (c.num_experts > 0) c.num_experts_per_tok_train else 0;
     m.legacy.caps.long_ctx = true;
     m.weight_prefix = "language_model.model";
     m.norm_has_offset = false;

@@ -41,11 +41,41 @@ pub const Settings = struct {
 
 pub const OverrideError = error{InvalidMoeTopK};
 
-/// Routed experts per token for a model trained with `k_train` of `num_experts`: the CLI override when one is set.
-pub fn servedTopK(k_train: u32, num_experts: u32, override: u32) OverrideError!u32 {
-    if (override == 0 or k_train == 0) return k_train;
-    if (num_experts != 0 and override > num_experts) return error.InvalidMoeTopK;
-    return override;
+/// Routed experts per token: the CLI override when set, else the config's count as merged; on an MoE (`num_experts`
+/// > 0) it must name 1..num_experts experts, whichever layer chose it.
+pub fn servedTopK(merged: u32, num_experts: u32, override: u32) OverrideError!u32 {
+    if (num_experts == 0) return merged;
+    const r = if (override != 0) override else merged;
+    if (r == 0 or r > num_experts) return error.InvalidMoeTopK;
+    return r;
+}
+
+/// The plugin settings key carrying the checkpoint's own `num_experts_per_tok` when a `config_overrides` layer changed
+/// it: the engine reads it off its unmerged config (`checkpointTopKOf`), the plugin takes it as k_train.
+pub const settings_key = "checkpoint_num_experts_per_tok";
+
+/// `num_experts_per_tok` of a config.json document (root or `text_config`); null when it names none.
+pub fn checkpointTopKOf(a: std.mem.Allocator, config_json: []const u8) ?u32 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const doc = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), config_json, .{}) catch return null;
+    return topKField(doc, "num_experts_per_tok");
+}
+
+/// `settings_key` in a plugin settings document; null when absent.
+pub fn checkpointTopKFromSettings(a: std.mem.Allocator, settings_json: []const u8) ?u32 {
+    if (settings_json.len == 0) return null;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const doc = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), settings_json, .{}) catch return null;
+    return topKField(doc, settings_key);
+}
+
+fn topKField(doc: std.json.Value, key: []const u8) ?u32 {
+    if (doc != .object) return null;
+    const obj = if (doc.object.get("text_config")) |tc| (if (tc == .object) tc.object else doc.object) else doc.object;
+    const v = obj.get(key) orelse doc.object.get(key) orelse return null;
+    return if (v == .integer and v.integer > 0 and v.integer <= std.math.maxInt(u32)) @intCast(v.integer) else null;
 }
 
 /// True when `token_alpha` changes anything: calibration on and the served top-k differs from the trained one.
@@ -61,6 +91,10 @@ test "token_alpha servedTopK: no override keeps the config's value; an override 
     try testing.expectEqual(@as(u32, 4), try servedTopK(8, 256, 4));
     try testing.expectError(error.InvalidMoeTopK, servedTopK(8, 256, 257));
     try testing.expectEqual(@as(u32, 0), try servedTopK(0, 0, 16)); // a dense model ignores it
+    // A merged config count is bounded like the flag.
+    try testing.expectError(error.InvalidMoeTopK, servedTopK(257, 256, 0));
+    try testing.expectError(error.InvalidMoeTopK, servedTopK(0, 256, 0));
+    try testing.expectEqual(@as(u32, 16), try servedTopK(16, 256, 0));
 }
 
 test "token_alpha applies: only token_alpha with r != k_train calibrates" {
@@ -72,3 +106,13 @@ test "token_alpha applies: only token_alpha with r != k_train calibrates" {
     try testing.expectEqual(Calibration.none, Calibration.parse("none").?);
     try testing.expect(Calibration.parse("global_alpha") == null);
 }
+
+test "token_alpha checkpointTopKOf: reads the count at the root or under text_config, and the settings key" {
+    const a = testing.allocator;
+    try testing.expectEqual(@as(?u32, 8), checkpointTopKOf(a, "{\"text_config\":{\"num_experts_per_tok\":8}}"));
+    try testing.expectEqual(@as(?u32, 2), checkpointTopKOf(a, "{\"num_experts_per_tok\":2}"));
+    try testing.expectEqual(@as(?u32, null), checkpointTopKOf(a, "{\"hidden_size\":64}"));
+    try testing.expectEqual(@as(?u32, 8), checkpointTopKFromSettings(a, "{\"checkpoint_num_experts_per_tok\":8}"));
+    try testing.expectEqual(@as(?u32, null), checkpointTopKFromSettings(a, ""));
+}
+

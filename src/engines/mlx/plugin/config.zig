@@ -17,6 +17,7 @@ const FsPackDir = @import("../../../host/registry/pack_dir.zig").FsPackDir;
 const intree = @import("intree.zig");
 const outside = @import("../../../host/plugins/loader.zig");
 const model_settings = @import("../../../host/registry/model_settings.zig");
+const topk_cal = @import("../../../sdk/blocks/moe/topk_calibration.zig");
 
 const ModelConfig = model.ModelConfig;
 
@@ -103,7 +104,12 @@ pub fn adapted(b: *Binding) ModelConfig {
 /// plugin serves, `error.PluginDeclinedNoLegacy` for a served type's pack
 /// its plugin declines. The engine's config of a served pack is the legacy parse with this binding attached.
 pub fn bindServed(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, config_json: []const u8, per_model: ?[]const u8) !?*Binding {
-    const why = switch (try resolve(io, a, model_dir, config_json, per_model)) {
+    return bindServedWith(io, a, model_dir, config_json, per_model, null);
+}
+
+/// `bindServed` of a `config_json` that already carries an override layer, `original` the pack's own config.json.
+pub fn bindServedWith(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, config_json: []const u8, per_model: ?[]const u8, original: ?[]const u8) !?*Binding {
+    const why = switch (try resolveWith(io, a, model_dir, config_json, per_model, original)) {
         .bound => |b| return b,
         .declined => |why| why,
     };
@@ -161,6 +167,16 @@ fn parseSettingsOf(a: std.mem.Allocator, o: model_settings.Override) ![]const u8
     return std.fmt.allocPrint(a, "{{{s}}}", .{body[1..]});
 }
 
+/// The settings plus the checkpoint's own routed top-k when an override layer changed it (`topk_calibration`), so a
+/// plugin calibrates against the count it was trained at; the settings unchanged otherwise.
+fn withCheckpointTopK(a: std.mem.Allocator, settings: []const u8, original: []const u8, merged: []const u8) ![]const u8 {
+    const k_train = topk_cal.checkpointTopKOf(a, original) orelse return settings;
+    if (topk_cal.checkpointTopKOf(a, merged) == k_train) return settings;
+    const key = "\"" ++ topk_cal.settings_key ++ "\":";
+    if (settings.len == 0) return std.fmt.allocPrint(a, "{{" ++ key ++ "{d}}}", .{k_train});
+    return std.fmt.allocPrint(a, "{{" ++ key ++ "{d},{s}", .{ k_train, settings[1..] });
+}
+
 /// The overrides a pack's config.json is served under, deep-merged in order: the pack's per-model
 /// `config_overrides` first, then the launch's `--config-overrides`, so the launch flag wins a key both name.
 /// Returns `config_json` itself when neither is set; an intermediate is freed, so `a` owns the result.
@@ -186,6 +202,11 @@ pub const Outcome = union(enum) { bound: *Binding, declined: []const u8 };
 /// `per_model` is the pack's `config_overrides` document; null when `raw_json` already has it merged
 /// (`model.parseConfigWith`), so one load merges the layer ONCE and the fingerprint hashes what was parsed.
 pub fn resolve(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, raw_json: []const u8, per_model: ?[]const u8) !Outcome {
+    return resolveWith(io, a, model_dir, raw_json, per_model, null);
+}
+
+/// `resolve`, `original` the pack's config.json before any override layer (null: `raw_json` is it).
+pub fn resolveWith(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, raw_json: []const u8, per_model: ?[]const u8, original: ?[]const u8) !Outcome {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     // The plugin parses what the legacy parse reads: the overrides land in both.
@@ -199,7 +220,7 @@ pub fn resolve(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, raw_json
     const dir = fs.packDir();
     const table = claimant(model_type, config_json, &dir) orelse
         return .{ .declined = if (served.serves(model_type)) "no single claimant" else "type not served" };
-    const settings = try parseSettingsOf(arena.allocator(), pack);
+    const settings = try withCheckpointTopK(arena.allocator(), try parseSettingsOf(arena.allocator(), pack), original orelse raw_json, config_json);
     const b = try a.create(Binding);
     b.* = .{ .table = table, .outside = outside.ownerOf(table) != null };
     const v = table.parse(&dir, abi.Str.of(config_json), .of(settings), null, false, &b.parsed);
@@ -1077,4 +1098,15 @@ test "spannedResidentBytes bills rank-0 unsharded embed and FP32 head accurately
     try testing.expect(rank0_bill > naive_rank0 + 10 * GiB);
     try testing.expectEqual((shards - embed_head_disk) * 20 / 64 + embed_head_disk + head_extra, rank0_bill);
     try testing.expectEqual((shards - embed_head_disk) * 22 / 64, worker_bill);
+}
+
+test "token_alpha plugin settings: the checkpoint's top-k rides along only when an override changed it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pack = "{\"text_config\":{\"num_experts_per_tok\":8}}";
+    const merged = "{\"text_config\":{\"num_experts_per_tok\":16}}";
+    try testing.expectEqualStrings("", try withCheckpointTopK(a, "", pack, pack));
+    try testing.expectEqualStrings("{\"checkpoint_num_experts_per_tok\":8}", try withCheckpointTopK(a, "", pack, merged));
+    try testing.expectEqualStrings("{\"checkpoint_num_experts_per_tok\":8,\"loopcd\":2}", try withCheckpointTopK(a, "{\"loopcd\":2}", pack, merged));
 }

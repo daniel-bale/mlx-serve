@@ -970,9 +970,31 @@ test "qwen4_exp plugin: token_alpha r=16 bills the engine's prefill like a pack 
 
 // The MoE and a plugin prefill on the default fixture, saved by the base commit and compared after the change
 // (`MLX_SERVE_GOLDEN_DIR`; unset, it skips): the routing without the flags is the base routing, bit for bit.
+// The base commit's outputs, as SHA-256 of each array's bytes; kernels pick tiles per GPU family, so they were
+// recorded on an M5-class (NAX) Mac and the test runs there only.
+const base_routing_sha256 = [4][]const u8{
+    "07fb7f0c11fceb893964f18a84214af66039548c6dd516895e412add56037d63",
+    "82eea6e40e7556f7fcf5bf56f2c04ad8bc815dd09c9244f8bf5a88caa77aa6bb",
+    "c4011c40a10c00362d86d4df6d7168e94e268bdee901e96be21cea8b2a831863",
+    "4e8ffd8c5fb60beb5f6c32e801c3594d1134771b7fff58f4eef1938cf6412f5e",
+};
+
+fn bf16Sha256(x: Array) ![64]u8 {
+    var c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(c);
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    try mlx.check(mlx.mlx_contiguous(&c, x, false, s));
+    try mlx.check(mlx.mlx_array_eval(c));
+    if (mlx.mlx_array_dtype(c) != .bfloat16) return error.TestExpectedBf16;
+    const p = mlx.mlx_array_data_bfloat16(c) orelse return error.TestNoHostData;
+    var d: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(p[0..mlx.mlx_array_size(c)]), &d, .{});
+    return std.fmt.bytesToHex(d, .lower);
+}
+
 test "qwen4_exp plugin: token_alpha golden, the MoE and a prefill without the flags equal the base commit" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    const golden = @import("../../sdk/testing/golden.zig");
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const t = try Twin.open(try fixture.files(arena.allocator(), 67, .bf16));
@@ -992,10 +1014,5 @@ test "qwen4_exp plugin: token_alpha golden, the MoE and a prefill without the fl
     defer for (outs) |o| {
         _ = mlx.mlx_array_free(o);
     };
-    try golden.expect("qwen4_moe_routing", &.{
-        .{ .name = "moe_rows1", .array = outs[0] },
-        .{ .name = "moe_rows3", .array = outs[1] },
-        .{ .name = "moe_rows9", .array = outs[2] },
-        .{ .name = "prefill_logits", .array = outs[3] },
-    });
+    for (outs, base_routing_sha256) |o, want| try testing.expectEqualStrings(want, &try bf16Sha256(o));
 }

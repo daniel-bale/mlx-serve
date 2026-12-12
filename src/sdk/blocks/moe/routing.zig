@@ -792,7 +792,10 @@ test "token_alpha: the fused bf16 router's renormalization drift does not reach 
     var logits = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(logits);
     try mlx.check(mlx.mlx_astype(&logits, lf, .bfloat16, s));
-    const routed = (try moeRouterTopK(s, logits, .{ .ctx = null }, 16, .softmax, true, 1.0, .bfloat16, 0, 0, null)) orelse try moeRoutingChain(logits, 16, s);
+    // The fused kernel's bf16 renormalization is the drift under test: the chain fallback would not exercise it.
+    if (!@import("router_kernel.zig").moeRouterFusedEnabled()) return error.SkipZigTest;
+    const routed = (try moeRouterTopK(s, logits, .{ .ctx = null }, 16, .softmax, true, 1.0, .bfloat16, 0, 0, null)) orelse
+        return error.TestFusedRouterDeclined;
     defer _ = mlx.mlx_array_free(routed.inds);
     defer _ = mlx.mlx_array_free(routed.norm_scores);
     const cal = try calibrateTokenAlpha(logits, routed.inds, routed.norm_scores, 8, s);

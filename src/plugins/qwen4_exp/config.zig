@@ -773,7 +773,7 @@ pub fn of(p: *const abi.Parsed) *const Config {
 }
 
 /// config.json (and, unless `stub`, the pack's sidecars) into `c`.
-pub fn parseInto(c: *Config, dir: *const abi.PackDir, config_json: []const u8, stub: bool) ParseError!void {
+pub fn parseInto(c: *Config, dir: *const abi.PackDir, config_json: []const u8, settings_json: []const u8, stub: bool) ParseError!void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const doc = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), config_json, .{}) catch return error.InvalidConfigField;
@@ -781,7 +781,9 @@ pub fn parseInto(c: *Config, dir: *const abi.PackDir, config_json: []const u8, s
     const mt = field(doc.object, "model_type") orelse return error.Unsupported;
     if (mt != .string or !isModelType(mt.string)) return error.Unsupported;
     try parseJson(c, doc.object);
-    try applyMoeTopK(c, checkpointTopK(dir) orelse c.num_experts_per_tok, topk_cal.Settings.fromEnv());
+    // The engine names the checkpoint's own count in the settings when an override layer changed it.
+    const k_train = topk_cal.checkpointTopKFromSettings(arena.allocator(), settings_json) orelse c.num_experts_per_tok;
+    try applyMoeTopK(c, k_train, topk_cal.Settings.fromEnv());
     // A sentence-transformers pooling sidecar makes the pack an embedding model.
     if (dir.has("1_Pooling/config.json")) return error.Unsupported;
     if (stub) return;
@@ -802,22 +804,6 @@ pub fn applyMoeTopK(c: *Config, k_train: u32, want: topk_cal.Settings) topk_cal.
     c.moe_calibration = want.calibration;
 }
 
-/// The pack's own `num_experts_per_tok`, read from its config.json before any `config_overrides` layer; null when
-/// the file is unreadable or names none.
-fn checkpointTopK(dir: *const abi.PackDir) ?u32 {
-    const buf = gpa.alloc(u8, 1 << 20) catch return null;
-    defer gpa.free(buf);
-    var why: abi.Verdict = .{};
-    const bytes = dir.readFile("config.json", buf, &why) orelse return null;
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const doc = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), bytes, .{}) catch return null;
-    if (doc != .object) return null;
-    const cfg = if (field(doc.object, "text_config")) |tc| (if (tc == .object) tc.object else return null) else doc.object;
-    const v = field(cfg, "num_experts_per_tok") orelse return null;
-    return u32Of(v) catch null;
-}
-
 /// The SSD prefix cache's layout namespace: the f32-state tag as before, plus the routing when it differs from the
 /// checkpoint's (`moe-r16-k8-token_alpha`), so state written under one routing is never restored under another.
 fn cacheNamespace(c: *Config) []const u8 {
@@ -829,11 +815,10 @@ fn cacheNamespace(c: *Config) []const u8 {
 }
 
 pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
-    _ = settings_json;
     if (span != null) return abi.Verdict.refuse(.unsupported, "qwen4_exp: a layer span (the cluster split) is served by the legacy path");
     const c = gpa.create(Config) catch return abi.Verdict.refuse(.failed, "qwen4_exp: out of memory");
     c.* = .{};
-    parseInto(c, dir, config_json.slice(), stub) catch |e| {
+    parseInto(c, dir, config_json.slice(), settings_json.slice(), stub) catch |e| {
         if (c.scaling_overrides) |doc| gpa.free(doc);
         gpa.destroy(c);
         return switch (e) {
@@ -1158,7 +1143,7 @@ test "qwen4_exp config: token_alpha keeps the config's top-k as k_train and serv
     try testing.expectError(error.InvalidMoeTopK, applyMoeTopK(&bad, 2, .{ .top_k = 5 }));
 }
 
-test "qwen4_exp config: token_alpha takes k_train from the pack's own config.json under a config_overrides count" {
+test "qwen4_exp config: token_alpha takes k_train from the engine's checkpoint count under a config_overrides count" {
     const env_mod = @import("../../env.zig");
     const merged = comptime blk: {
         const needle = "\"num_experts_per_tok\":2";
@@ -1171,7 +1156,7 @@ test "qwen4_exp config: token_alpha takes k_train from the pack's own config.jso
     defer cal.restore();
     {
         var p: abi.Parsed = .{};
-        try testing.expect(parse(&dir, .of(merged), .{}, null, true, &p).isOk());
+        try testing.expect(parse(&dir, .of(merged), .of("{\"" ++ topk_cal.settings_key ++ "\":2}"), null, true, &p).isOk());
         defer freeParsed(&p);
         try testing.expectEqual(@as(u32, 3), of(&p).num_experts_per_tok);
         try testing.expectEqual(@as(u32, 2), of(&p).num_experts_per_tok_train);
@@ -1191,6 +1176,17 @@ test "qwen4_exp config: token_alpha takes k_train from the pack's own config.jso
         defer k.restore();
         var p: abi.Parsed = .{};
         const v = parse(&dir, .of(tiny_text), .{}, null, true, &p);
+        try testing.expect(v.code == .failed and std.mem.indexOf(u8, v.why.slice(), "InvalidMoeTopK") != null);
+    }
+    {
+        // So is a config_overrides count past num_experts, with no flag.
+        const past = comptime blk: {
+            const needle = "\"num_experts_per_tok\":2";
+            const i = std.mem.indexOf(u8, tiny_text, needle).?;
+            break :blk tiny_text[0..i] ++ "\"num_experts_per_tok\":5" ++ tiny_text[i + needle.len ..];
+        };
+        var p: abi.Parsed = .{};
+        const v = parse(&dir, .of(past), .of("{\"" ++ topk_cal.settings_key ++ "\":2}"), null, true, &p);
         try testing.expect(v.code == .failed and std.mem.indexOf(u8, v.why.slice(), "InvalidMoeTopK") != null);
     }
 }

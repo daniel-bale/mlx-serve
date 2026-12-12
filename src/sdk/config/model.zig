@@ -18,6 +18,7 @@ const qwen4_exp = @import("../../plugins/qwen4_exp/qwen4_exp.zig");
 const distributed = @import("../../engines/mlx/cluster/distributed.zig");
 const qwen4_ple = @import("../../plugins/qwen4_exp/ple_table.zig");
 const qwen4_config = @import("../../plugins/qwen4_exp/config.zig");
+const topk_cal = @import("../blocks/moe/topk_calibration.zig");
 const kv_quant_mod = @import("../blocks/attention/kv_quant.zig");
 const mtp_acceptance_mod = @import("../spec/mtp_acceptance.zig");
 const weights_load = @import("../weights/load.zig");
@@ -218,6 +219,8 @@ pub const ModelConfig = struct {
     // MoE
     num_experts: u32 = 0,
     num_experts_per_tok: u32 = 0,
+    /// Qwen4: the pack's own `num_experts_per_tok`, before any override layer or `--moe-top-k`; 0 when it names none.
+    moe_checkpoint_top_k: u32 = 0,
     moe_intermediate_size: u32 = 0,
     /// Nemotron-H Puzzle: routed experts run in this width, not `hidden_size`.
     /// 0 means the uniform trunk (no fc1/fc2_latent_proj).
@@ -1773,7 +1776,7 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     // (bills, cache sizing, batching, sampling and thinking defaults) stays as it was; the plugin's facts alone
     // only for a type the legacy parse cannot read. An outside plugin's binding takes the legacy parse only when its
     // parse asks for it (`Parsed.engine_config`); otherwise its facts alone.
-    const binding = if (served) try plugin_config.bindServed(io, allocator, model_dir, scoped, null) else null;
+    const binding = if (served) try plugin_config.bindServedWith(io, allocator, model_dir, scoped, null, content) else null;
     errdefer if (binding) |b| b.destroy(allocator);
     if (binding) |b| if (b.outside and !b.parsed.wantsEngineConfig()) return stamped(plugin_config.adapted(b), &per_model);
     var config = parseConfigFromJson(allocator, scoped) catch |e| {
@@ -1792,6 +1795,7 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     if (binding) |b| if (config.isQwen4() and b.parsed.shell.num_experts_per_tok != 0) {
         config.num_experts_per_tok = b.parsed.shell.num_experts_per_tok;
     };
+    if (config.isQwen4()) config.moe_checkpoint_top_k = topk_cal.checkpointTopKOf(allocator, content) orelse 0;
     if (config.isDsv41()) config.pack_dir = try allocator.dupe(u8, model_dir);
     // Its outside plugin reads no vision tower.
     if (config.isGlm5() and declaresExpertStreaming(allocator, scoped)) {
