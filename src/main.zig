@@ -318,6 +318,15 @@ fn printUsage(io: std.Io) void {
         \\                        memory fit-gate still applies at load).
         \\                        DeepSeek-V4.1 runs the stages its pack ships
         \\                        unless --no-mtp.
+        \\  --moe-top-k N       Routed experts per token on an MoE model (default:
+        \\                        the config's num_experts_per_tok). Qwen4 only.
+        \\  --moe-topk-norm-calibration none|token_alpha
+        \\                      With --moe-top-k != the trained top-k, rescale
+        \\                        each token's routed weights by
+        \\                        mass(top-r)/mass(top-k_train) ("Watch Your
+        \\                        Norms", Eq. 4). Default none.
+        \\  --moe-topk-norm-check N
+        \\                      Log N evaluated alpha spot checks (diagnostic).
         \\  --decode-attn-quant / --no-decode-attn-quant
         \\                      Serve decode from quantized side copies of
         \\                      DENSE (bf16/f16) attention projection weights:
@@ -651,6 +660,16 @@ fn loraRefuseShadow(alias: []const u8) noreturn {
 fn loraRefuse(e: anyerror, path: []const u8) noreturn {
     log.err("adapter not found ({s}): '{s}'\n", .{ @errorName(e), path });
     std.process.exit(1);
+}
+
+/// A CLI value into the registered variable a plugin's MLX-free config reads.
+fn setArgEnv(comptime name: @EnumLiteral(), value: []const u8) void {
+    var buf: [64]u8 = undefined;
+    const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{value}, 0) catch {
+        log.err("{s}: value too long\n", .{@tagName(name)});
+        std.process.exit(1);
+    };
+    env.set(name, z.ptr);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -1137,6 +1156,23 @@ pub fn main(init: std.process.Init) !void {
             // ~11 GB resident, so the default leaves them lazy and serves
             // serial. deepseek_v4.initModel reads the env at model load.
             env.set(.MLX_SERVE_DSV4_DSPARK, "1");
+        } else if (std.mem.eql(u8, args[i], "--moe-top-k") and i + 1 < args.len) {
+            i += 1;
+            if ((std.fmt.parseInt(u32, args[i], 10) catch 0) == 0) {
+                log.err("--moe-top-k: expected a positive integer, got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            }
+            setArgEnv(.MLX_SERVE_MOE_TOP_K, args[i]);
+        } else if (std.mem.eql(u8, args[i], "--moe-topk-norm-calibration") and i + 1 < args.len) {
+            i += 1;
+            if (@import("sdk/blocks/moe/topk_calibration.zig").Calibration.parse(args[i]) == null) {
+                log.err("--moe-topk-norm-calibration: expected none or token_alpha, got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            }
+            setArgEnv(.MLX_SERVE_MOE_TOPK_NORM_CALIBRATION, args[i]);
+        } else if (std.mem.eql(u8, args[i], "--moe-topk-norm-check") and i + 1 < args.len) {
+            i += 1;
+            setArgEnv(.MLX_SERVE_MOE_TOPK_NORM_CHECK, args[i]);
         } else if (std.mem.eql(u8, args[i], "--decode-attn-quant")) {
             @import("sdk/blocks/attention/decode_attn_quant.zig").cli().decode_attn_quant_flag = true;
         } else if (std.mem.eql(u8, args[i], "--no-decode-attn-quant")) {

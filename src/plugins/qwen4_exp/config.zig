@@ -10,6 +10,7 @@ const sdk = @import("../../sdk/plugin.zig");
 const generation = @import("../../sdk/config/generation.zig");
 const ple_table = @import("ple_table.zig");
 const mrope = @import("../../sdk/vision/mrope.zig");
+const topk_cal = @import("../../sdk/blocks/moe/topk_calibration.zig");
 
 pub const model_types = [_][]const u8{ "qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text" };
 
@@ -70,7 +71,11 @@ pub const Config = struct {
     modelopt: bool = false,
 
     num_experts: u32 = 0,
+    /// Routed experts per token as served (`--moe-top-k` when set).
     num_experts_per_tok: u32 = 0,
+    /// The config's own `num_experts_per_tok`, before `--moe-top-k`.
+    num_experts_per_tok_train: u32 = 0,
+    moe_calibration: topk_cal.Calibration = .none,
     /// The pack names `expert_quant`: its routed experts are in a format only the outside quant plugin claiming the
     /// pack reads (`outside.zig`).
     expert_quant: bool = false,
@@ -221,6 +226,7 @@ pub const Config = struct {
 };
 
 pub const ParseError = error{
+    InvalidMoeTopK,
     InvalidConfigField,
     UnsupportedQuantMode,
     UnsupportedQuantBits,
@@ -773,6 +779,7 @@ pub fn parseInto(c: *Config, dir: *const abi.PackDir, config_json: []const u8, s
     const mt = field(doc.object, "model_type") orelse return error.Unsupported;
     if (mt != .string or !isModelType(mt.string)) return error.Unsupported;
     try parseJson(c, doc.object);
+    try applyMoeTopK(c, topk_cal.Settings.fromEnv());
     // A sentence-transformers pooling sidecar makes the pack an embedding model.
     if (dir.has("1_Pooling/config.json")) return error.Unsupported;
     if (stub) return;
@@ -783,6 +790,13 @@ pub fn parseInto(c: *Config, dir: *const abi.PackDir, config_json: []const u8, s
     if (c.gen_top_p == null) c.gen_top_p = 0.95;
     if (c.qwen_vision) applyProcessor(c, dir, buf);
     c.embedded_ngram = indexNamesNgramShards(dir);
+}
+
+/// `--moe-top-k` / `--moe-topk-norm-calibration`: the served top-k replaces the config's, which stays as k_train.
+pub fn applyMoeTopK(c: *Config, want: topk_cal.Settings) topk_cal.OverrideError!void {
+    c.num_experts_per_tok_train = c.num_experts_per_tok;
+    c.num_experts_per_tok = try topk_cal.servedTopK(c.num_experts_per_tok, c.num_experts, want.top_k);
+    c.moe_calibration = want.calibration;
 }
 
 pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
@@ -965,8 +979,8 @@ pub const tiny_dense =
 
 test "qwen4_exp config: dense Qwen4 parses with no PLE, its period from layer_types and transformers' QSA defaults" {
     const c = try parseOk(tiny_dense);
-    defer if (c.scaling_overrides) |doc| gpa.free(doc);
     defer gpa.destroy(c);
+    defer if (c.scaling_overrides) |doc| gpa.free(doc);
     try testing.expectEqual(@as(i32, -1), c.ple_layer_idx);
     try testing.expectEqual(@as(u32, 2), c.full_attention_interval);
     try testing.expect(!c.isFullLayer(0) and c.isFullLayer(1) and c.attnLayers() == 2);
@@ -977,8 +991,8 @@ test "qwen4_exp config: dense Qwen4 parses with no PLE, its period from layer_ty
     // Qwen4-MoE defaults four indexer heads; a key the config spells wins over the default.
     const text_cfg = tiny_dense["{\"model_type\":\"qwen4\",\"text_config\":{".len..];
     const moe = try parseOk("{\"model_type\":\"qwen4_moe\",\"text_config\":{\"indexer_budget\":64," ++ text_cfg);
-    defer if (moe.scaling_overrides) |doc| gpa.free(doc);
     defer gpa.destroy(moe);
+    defer if (moe.scaling_overrides) |doc| gpa.free(doc);
     try testing.expectEqual(@as(u32, 4), moe.indexer_n_heads);
     try testing.expectEqual(@as(u32, 64), moe.indexer_budget);
 }
@@ -1006,8 +1020,8 @@ test "qwen4_exp config: layer types, output gate and top-k norm the trunk cannot
     // A matching list, a sigmoid gate beside a SiLU hidden_act, and renormalized top-k all parse.
     const ok = try parseOk("{\"model_type\":\"qwen4_exp_text\",\"layer_types\":[\"linear_attention\",\"indexed_attention\",\"linear_attention\",\"full_attention\"]," ++
         "\"hidden_act\":\"silu\",\"output_gate_type\":\"sigmoid\",\"norm_topk_prob\":true," ++ tail);
-    defer if (ok.scaling_overrides) |doc| gpa.free(doc);
     defer gpa.destroy(ok);
+    defer if (ok.scaling_overrides) |doc| gpa.free(doc);
     try testing.expectEqual(@as(u32, 2), ok.full_attention_interval);
 }
 
@@ -1028,8 +1042,8 @@ test "qwen4_exp config: the flat text pack parses with the family defaults and i
 
 test "qwen4_exp config: the recipe scales an unscaled rope, and a scaled one is offered nothing" {
     const c = try parseOk(tiny_text);
-    defer if (c.scaling_overrides) |d| gpa.free(d);
     defer gpa.destroy(c);
+    defer if (c.scaling_overrides) |d| gpa.free(d);
     const orig = c.max_position_embeddings;
     try testing.expect(!c.rope_yarn);
     try testing.expect(orig > 0 and c.scaling_window > orig and c.scaling_window <= yarn_ceiling);
@@ -1098,4 +1112,18 @@ test "qwen4_exp config: a K pack's trunk_quant and trellis n-gram table parse; a
         const v = parse(&dir, .of(json), .{}, null, true, &p);
         try testing.expect(v.code == .failed and std.mem.indexOf(u8, v.why.slice(), bad[1]) != null and p.private == null);
     }
+}
+
+test "qwen4_exp config: token_alpha keeps the config's top-k as k_train and serves --moe-top-k" {
+    var c: Config = .{ .num_experts = 4, .num_experts_per_tok = 2 };
+    try applyMoeTopK(&c, .{});
+    try testing.expectEqual(@as(u32, 2), c.num_experts_per_tok);
+    try testing.expectEqual(@as(u32, 2), c.num_experts_per_tok_train);
+    try testing.expectEqual(topk_cal.Calibration.none, c.moe_calibration);
+    try applyMoeTopK(&c, .{ .top_k = 3, .calibration = .token_alpha });
+    try testing.expectEqual(@as(u32, 3), c.num_experts_per_tok);
+    try testing.expectEqual(@as(u32, 2), c.num_experts_per_tok_train);
+    try testing.expectEqual(topk_cal.Calibration.token_alpha, c.moe_calibration);
+    var bad: Config = .{ .num_experts = 4, .num_experts_per_tok = 2 };
+    try testing.expectError(error.InvalidMoeTopK, applyMoeTopK(&bad, .{ .top_k = 5 }));
 }

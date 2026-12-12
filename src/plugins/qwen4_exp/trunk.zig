@@ -75,6 +75,13 @@ pub const Trunk = struct {
     dist_tp: ?*distributed_mod.Peer = null,
 
     compiled_moe_routing: ?mlx.mlx_closure = null,
+    /// The config's own top-k and `--moe-topk-norm-calibration` (`topk_calibration.zig`); `config.num_experts_per_tok`
+    /// is the served r. `compiled_moe_alpha` is set only while they calibrate.
+    moe_k_train: u32 = 0,
+    moe_calibration: @import("../../sdk/blocks/moe/topk_calibration.zig").Calibration = .none,
+    compiled_moe_alpha: ?mlx.mlx_closure = null,
+    /// `--moe-topk-norm-check`: evaluated spot checks still to log.
+    moe_check_remaining: u32 = 0,
     compiled_gdn_gate: ?mlx.mlx_closure = null,
     /// The hyper-connection elementwise tails, one kernel each: silu(down), mean(sigma(up)*normed), 2sigma(inject),
     /// stream + out*inj.
@@ -299,6 +306,7 @@ pub const Trunk = struct {
     pub const computeMoeRouting = @import("trunk/moe.zig").computeMoeRouting;
     pub const moeRoutingUncompiled = @import("trunk/moe.zig").moeRoutingUncompiled;
     pub const compileMoeRouting = @import("trunk/moe.zig").compileMoeRouting;
+    pub const compileMoeAlpha = @import("trunk/moe.zig").compileMoeAlpha;
     // trunk/verify.zig
     pub const verifyRowsJoined = @import("trunk/verify.zig").verifyRowsJoined;
     pub const attnVerifyRows = @import("trunk/verify.zig").attnVerifyRows;
@@ -375,6 +383,7 @@ pub const Trunk = struct {
     pub fn prepare(self: *Trunk) void {
         if (mlx.noGpuBackend()) return;
         self.compileMoeRouting();
+        self.compileMoeAlpha();
         if (self.config.linear_num_key_heads > 0) self.compileGdnGate();
         self.compileQwen4Hc();
     }
@@ -382,7 +391,7 @@ pub const Trunk = struct {
     pub fn deinit(self: *Trunk) void {
         if (self.verify_joined_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_joined_logits);
         lane_qmm.release(@intFromPtr(self));
-        inline for (.{ self.compiled_moe_routing, self.compiled_gdn_gate, self.compiled_hc_silu, self.compiled_hc_mix, self.compiled_hc_inj, self.compiled_hc_write, self.compiled_ple_gvn, self.compiled_ple_tail }) |c| {
+        inline for (.{ self.compiled_moe_routing, self.compiled_moe_alpha, self.compiled_gdn_gate, self.compiled_hc_silu, self.compiled_hc_mix, self.compiled_hc_inj, self.compiled_hc_write, self.compiled_ple_gvn, self.compiled_ple_tail }) |c| {
             if (c) |cl| _ = mlx.mlx_closure_free(cl);
         }
         inline for (.{ self.gdn_ones_w, self.gdn_q_scale, self.gdn_k_scale, self.gdn_eps, self.rope_freqs_yarn, self.yarn_mscale }) |a| {

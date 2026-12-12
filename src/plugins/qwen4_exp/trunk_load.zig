@@ -11,6 +11,8 @@ const ple_gpu = @import("ple_gpu.zig");
 const distributed_mod = @import("../../engines/mlx/cluster/distributed.zig");
 const fused_rows = @import("../../sdk/blocks/linear/fused_rows.zig");
 const Trunk = @import("trunk.zig").Trunk;
+const topk_cal = @import("../../sdk/blocks/moe/topk_calibration.zig");
+const env = @import("../../env.zig");
 const loadHcWeights = @import("load.zig").loadHcWeights;
 const splitMergedInject = @import("load.zig").splitMergedInject;
 const splitPackedExperts = @import("load.zig").splitPackedExperts;
@@ -69,6 +71,9 @@ pub const Options = struct {
     trunk_quant: bool = false,
     /// The pack names `expert_quant` (`Config.expert_quant`): only the outside plugin claiming it reads its experts.
     expert_quant: bool = false,
+    /// The config's own top-k (`Config.num_experts_per_tok_train`) and `--moe-topk-norm-calibration`.
+    moe_k_train: u32 = 0,
+    moe_calibration: topk_cal.Calibration = .none,
 };
 
 /// `config` is borrowed for the trunk's life; `weights` must outlive it.
@@ -341,6 +346,9 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         .mtp_uniform_affine_trunk = calibrated and uniform_bits and mtp_nax_profile.mtpNaxUniformAffineTrunkFrom(config, ml.moe_layers),
         .mtp_oqe_affine_trunk = calibrated and config.quant_bits == 4 and mtp_nax_profile.mtpNaxOqeAffineTrunkFrom(config, ml.moe_layers),
         .outside = ext,
+        .moe_k_train = if (opts.moe_k_train != 0) opts.moe_k_train else config.num_experts_per_tok,
+        .moe_calibration = opts.moe_calibration,
+        .moe_check_remaining = env.int(.MLX_SERVE_MOE_TOPK_NORM_CHECK, u32, 0),
     };
 }
 
