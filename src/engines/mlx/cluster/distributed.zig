@@ -1272,8 +1272,19 @@ fn samePlannedStages(planned: Shard, wants: bool) !void {
 /// load the split is chosen and the worker told to load its part; reloads reuse it.
 pub const Part = union(enum) { span: LayerSpan, shard: Shard, remote: LayerSpan };
 
+/// A routed top-k other than the checkpoint's (a flag or a `config_overrides` count) or a calibration is not carried
+/// between ranks, so a split model could route two ways: refused by name on either side.
+fn refuseMoeRoutingOverride(config: *const model_mod.ModelConfig) !void {
+    const want = @import("../../../sdk/blocks/moe/topk_calibration.zig").Settings.fromEnv();
+    const k = config.moe_checkpoint_top_k;
+    if (want.top_k == 0 and want.calibration == .none and (k == 0 or config.num_experts_per_tok == k)) return;
+    log.err("[dist] a routed top-k other than the checkpoint's ({d} vs {d}) or --moe-topk-norm-calibration is not supported on a cluster split\n", .{ config.num_experts_per_tok, k });
+    return error.DistMoeRoutingOverride;
+}
+
 pub fn planFor(model_dir: []const u8, config: *const model_mod.ModelConfig) !?Part {
     if (!serves(model_dir)) return null;
+    try refuseMoeRoutingOverride(config);
     const p = try join();
     if (p.planned) {
         try p.samePlannedCopy(model_dir);
@@ -2840,6 +2851,7 @@ const Loaded = struct {
 
 fn load(io: std.Io, allocator: std.mem.Allocator, dir: []const u8, config: *model_mod.ModelConfig, mode: Mode, span: LayerSpan) !Loaded {
     if (!config.isQwen4()) return error.DistArchUnsupported;
+    try refuseMoeRoutingOverride(config);
     switch (mode) {
         .pipeline => try config.applyLayerSpan(span),
         .tensor => try config.applyShard(.{ .rank = 1, .size = 2 }),
@@ -4346,4 +4358,22 @@ test "dist N-rank: ModelTable.dist plugin supports pipeline across 2, 4, 8 Macs 
     table.dist = null;
     try std.testing.expect(!pluginHasDist(&cfg) and !supportsPipeline(&cfg));
     try std.testing.expectEqual(whole, shareForRanks(g4, &cfg, whole, &.{ 256_000, 256_000, 256_000, 256_000 }));
+}
+
+test "token_alpha: a routed top-k override or calibration is refused on a cluster split" {
+    var cfg: model_mod.ModelConfig = .{ .num_experts_per_tok = 8, .moe_checkpoint_top_k = 8 };
+    try refuseMoeRoutingOverride(&cfg);
+    {
+        const o = env.override(.MLX_SERVE_MOE_TOP_K, "16");
+        defer o.restore();
+        try std.testing.expectError(error.DistMoeRoutingOverride, refuseMoeRoutingOverride(&cfg));
+    }
+    {
+        const o = env.override(.MLX_SERVE_MOE_TOPK_NORM_CALIBRATION, "token_alpha");
+        defer o.restore();
+        try std.testing.expectError(error.DistMoeRoutingOverride, refuseMoeRoutingOverride(&cfg));
+    }
+    // A config_overrides count, with no flag, is refused the same.
+    cfg.num_experts_per_tok = 16;
+    try std.testing.expectError(error.DistMoeRoutingOverride, refuseMoeRoutingOverride(&cfg));
 }

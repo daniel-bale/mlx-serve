@@ -53,6 +53,7 @@ const RouterGate = router_kernel.RouterGate;
 const moeRouterFusedEnabled = router_kernel.moeRouterFusedEnabled;
 const moeRouterTopK = router_kernel.moeRouterTopK;
 const routing = @import("../../../sdk/blocks/moe/routing.zig");
+const topk_cal = @import("../../../sdk/blocks/moe/topk_calibration.zig");
 const MoeRouting = routing.MoeRouting;
 const moeRoutingChain = routing.moeRoutingChain;
 const verify_kernels = @import("../../../sdk/blocks/moe/verify_kernels.zig");
@@ -1286,9 +1287,75 @@ pub fn scaleExperts(self: *const Trunk, out: *mlx.mlx_array, scale: mlx.mlx_arra
     out.* = scaled;
 }
 
+/// The routing every MoE path takes (decode, batched decode, prefill, verify rows, the MTP head): top-r renormalized,
+/// then, under `--moe-topk-norm-calibration token_alpha` with r != k_train, each token's routed weights times alpha.
+/// The shared-expert gate logit is passed through untouched. Returns owned arrays — caller must free them.
+pub fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?RouterGate) !MoeRouting {
+    var routed = try computeMoeRoutingRenorm(self, router_logits, gate);
+    const r = self.config.num_experts_per_tok;
+    if (!topk_cal.applies(self.moe_calibration, r, self.moe_k_train)) return routed;
+    errdefer {
+        _ = mlx.mlx_array_free(routed.inds);
+        _ = mlx.mlx_array_free(routed.norm_scores);
+        if (routed.gate_logit.ctx != null) _ = mlx.mlx_array_free(routed.gate_logit);
+    }
+    const cal = try calibrateMoeRouting(self, router_logits, routed.inds, routed.norm_scores);
+    const chk = &@constCast(self).moe_check_remaining;
+    if (chk.* > 0) {
+        chk.* -= 1;
+        routing.spotCheck(router_logits, routed.inds, routed.norm_scores, cal, r, self.moe_k_train, self.s);
+    }
+    _ = mlx.mlx_array_free(routed.norm_scores);
+    routed.norm_scores = cal;
+    return routed;
+}
+
+/// `norm_scores * alpha` through the compiled closure when there is one.
+fn calibrateMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, inds: mlx.mlx_array, norm_scores: mlx.mlx_array) !mlx.mlx_array {
+    const compiled = self.compiled_moe_alpha orelse return routing.calibrateTokenAlpha(router_logits, inds, norm_scores, @intCast(self.moe_k_train), self.s);
+    const in_arr = [_]mlx.mlx_array{ router_logits, inds, norm_scores };
+    const in_vec = mlx.mlx_vector_array_new_data(&in_arr, 3);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var out_vec = mlx.mlx_vector_array{ .ctx = null };
+    defer _ = mlx.mlx_vector_array_free(out_vec);
+    try mlx.check(mlx.mlx_closure_apply(&out_vec, compiled, in_vec));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, out_vec, 0));
+    return out;
+}
+
+/// Compile the token_alpha tail (softmax, gather, top-k_train, two sums, divide, scale) into one closure; only
+/// while it calibrates. Logs the served routing either way an override is set.
+pub fn compileMoeAlpha(self: *Trunk) void {
+    const r = self.config.num_experts_per_tok;
+    if (r != self.moe_k_train) log.info("[moe-calib] routed experts per token r={d} (config k_train={d}), calibration={s}\n", .{ r, self.moe_k_train, @tagName(self.moe_calibration) });
+    if (!topk_cal.applies(self.moe_calibration, r, self.moe_k_train)) return;
+    const raw = mlx.mlx_closure_new_func_payload(&moeAlphaClosureCallback, @ptrCast(self), null);
+    var compiled = mlx.mlx_closure{ .ctx = null };
+    const rc = mlx.mlx_compile(&compiled, raw, false);
+    _ = mlx.mlx_closure_free(raw);
+    if (rc == 0 and compiled.ctx != null) self.compiled_moe_alpha = compiled;
+    log.info("[moe-calib] token_alpha active: r={d} k_train={d} (compiled={})\n", .{ r, self.moe_k_train, self.compiled_moe_alpha != null });
+}
+
+fn moeAlphaClosureCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+    const self: *Trunk = @ptrCast(@alignCast(payload.?));
+    var args: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+    defer for (args) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (&args, 0..) |*a, i| if (mlx.mlx_vector_array_get(a, input, i) != 0) return -1;
+    const out = routing.calibrateTokenAlpha(args[0], args[1], args[2], @intCast(self.moe_k_train), self.s) catch return -1;
+    defer _ = mlx.mlx_array_free(out);
+    const out_arr = [_]mlx.mlx_array{out};
+    res.* = mlx.mlx_vector_array_new_data(&out_arr, 1);
+    return 0;
+}
+
 /// Apply the compiled MoE routing closure if available, else fall back.
 /// Returns owned `inds` + `norm_scores` — caller must free both.
-pub fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?RouterGate) !MoeRouting {
+fn computeMoeRoutingRenorm(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?RouterGate) !MoeRouting {
     const k: c_int = @intCast(self.config.num_experts_per_tok);
     if (try moeRouterTopK(
         self.s,

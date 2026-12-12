@@ -26,6 +26,7 @@ pub fn toModelConfig(a: std.mem.Allocator, c: *const Config, dir: ?[]const u8) !
         @field(m, name) = convert(@TypeOf(@field(m, name)), @field(c, name));
     }
     m.model_type = "qwen4_exp";
+    m.moe_checkpoint_top_k = if (c.num_experts > 0) c.num_experts_per_tok_train else 0;
     m.legacy.caps.long_ctx = true;
     m.weight_prefix = "language_model.model";
     m.norm_has_offset = false;
@@ -58,7 +59,7 @@ pub fn toModelConfig(a: std.mem.Allocator, c: *const Config, dir: ?[]const u8) !
 /// The family's fields the engine's config has no slot for.
 fn isPluginOnly(comptime name: []const u8) bool {
     @setEvalBranchQuota(10_000);
-    for ([_][]const u8{ "embedded_ngram", "mrope_inv_freq", "trunk_quant", "ngram_file", "ngram_file_len", "scaling_overrides", "scaling_window", "thinks_by_default" }) |n| {
+    for ([_][]const u8{ "embedded_ngram", "mrope_inv_freq", "trunk_quant", "ngram_file", "ngram_file_len", "scaling_overrides", "scaling_window", "thinks_by_default", "num_experts_per_tok_train", "moe_calibration", "cache_ns" }) |n| {
         if (std.mem.eql(u8, name, n)) return true;
     }
     return false;

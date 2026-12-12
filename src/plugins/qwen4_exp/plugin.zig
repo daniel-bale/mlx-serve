@@ -247,6 +247,8 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         .ctx = ctx,
         .trunk_quant = config.of(ctx.parsed).trunk_quant,
         .expert_quant = config.of(ctx.parsed).expert_quant,
+        .moe_k_train = config.of(ctx.parsed).num_experts_per_tok_train,
+        .moe_calibration = config.of(ctx.parsed).moe_calibration,
     });
     m.trunk.prepare();
     m.split = BufferSplit.of(ctx.host, command_buffer_mb);

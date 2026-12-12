@@ -769,3 +769,250 @@ test "qwen4_exp plugin: DFlash next_layer_mix capture fills every slot including
         try testing.expectEqual(@as(f32, 0.0), try relErr(.{ .ctx = a_drop.ctx }, .{ .ctx = a_keep.ctx }));
     }
 }
+
+/// `a` as f32 host values (evaluated, contiguous).
+fn hostF32(a: Array, out: []f32) !void {
+    var f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f);
+    try mlx.check(mlx.mlx_astype(&f, a, .float32, mlx.gpuStream()));
+    var c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(c);
+    try mlx.check(mlx.mlx_contiguous(&c, f, false, mlx.gpuStream()));
+    try mlx.check(mlx.mlx_array_eval(c));
+    const p = mlx.mlx_array_data_float32(c) orelse return error.InvalidDtype;
+    @memcpy(out, p[0..out.len]);
+}
+
+/// The token's softmax mass in its top `r` over its mass in the top `k` (Eq. 4), in f64.
+fn refAlpha(logits: []const f32, r: usize, k: usize) f64 {
+    var p: [256]f64 = undefined;
+    var z: f64 = 0;
+    for (logits, 0..) |v, i| {
+        p[i] = @exp(@as(f64, v));
+        z += p[i];
+    }
+    std.mem.sort(f64, p[0..logits.len], {}, std.sort.desc(f64));
+    var mr: f64 = 0;
+    var mk: f64 = 0;
+    for (p[0..r]) |v| mr += v / z;
+    for (p[0..k]) |v| mk += v / z;
+    return mr / mk;
+}
+
+test "qwen4_exp plugin: token_alpha with r == k_train, or calibration none, leaves the MoE bit-identical" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const t = try Twin.open(try fixture.files(arena.allocator(), 67, .bf16));
+    defer t.close();
+    const xfm = &t.xfm;
+    const mw = &xfm.moe_layers[0].mlp.moe;
+    try testing.expectEqual(xfm.config.num_experts_per_tok, xfm.moe_k_train);
+    var prng = std.Random.DefaultPrng.init(0xA1FA);
+    for ([_]c_int{ 1, 3, 9 }) |rows| {
+        const x = try randRows(prng.random(), rows);
+        defer _ = mlx.mlx_array_free(x);
+        xfm.moe_calibration = .none;
+        const base = try xfm.moeMLP(x, mw);
+        defer _ = mlx.mlx_array_free(base);
+        try mlx.check(mlx.mlx_array_eval(base));
+        // r == k_train: token_alpha is armed but has nothing to calibrate.
+        xfm.moe_calibration = .token_alpha;
+        xfm.compileMoeAlpha();
+        try testing.expect(xfm.compiled_moe_alpha == null);
+        const same_k = try xfm.moeMLP(x, mw);
+        defer _ = mlx.mlx_array_free(same_k);
+        try mlx.check(mlx.mlx_array_eval(same_k));
+        try ops.expectBitEqual(same_k, base);
+        // r != k_train with calibration none: plain top-r renormalization, as before the change.
+        xfm.moe_calibration = .none;
+        xfm.moe_k_train = xfm.config.num_experts_per_tok + 1;
+        defer xfm.moe_k_train = xfm.config.num_experts_per_tok;
+        const off = try xfm.moeMLP(x, mw);
+        defer _ = mlx.mlx_array_free(off);
+        try mlx.check(mlx.mlx_array_eval(off));
+        try ops.expectBitEqual(off, base);
+    }
+}
+
+/// The 256-expert, k=8 fixture (the served Qwen4-35B-A3B routing), served through the plugin's real config path under
+/// `--moe-top-k r --moe-topk-norm-calibration token_alpha`.
+fn openRouted(arena: std.mem.Allocator, seed: u64, r: [:0]const u8) !*Twin {
+    const env = @import("../../env.zig");
+    const k = env.override(.MLX_SERVE_MOE_TOP_K, r.ptr);
+    defer k.restore();
+    const c = env.override(.MLX_SERVE_MOE_TOPK_NORM_CALIBRATION, "token_alpha");
+    defer c.restore();
+    return Twin.open(try fixture.filesWith(arena, seed, .bf16, .{ .experts = 256, .top_k = 8 }));
+}
+
+test "qwen4_exp plugin: token_alpha through the real config path, 256 experts k_train=8, r=4 and r=16: routed weights sum to alpha, the shared expert untouched" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    for ([_][:0]const u8{ "4", "16" }) |r_txt| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const t = try openRouted(arena.allocator(), 71, r_txt);
+        defer t.close();
+        const r = try std.fmt.parseInt(u32, r_txt, 10);
+        const xfm = t.inner();
+        try testing.expectEqual(r, xfm.config.num_experts_per_tok);
+        try testing.expectEqual(@as(u32, 8), xfm.moe_k_train);
+        try testing.expectEqual(@import("../../sdk/blocks/moe/topk_calibration.zig").Calibration.token_alpha, xfm.moe_calibration);
+        try testing.expect(xfm.compiled_moe_alpha != null);
+        const mw = &xfm.moe_layers[0].mlp.moe;
+        try testing.expect(mw.shared_gate_vec.ctx != null);
+        var prng = std.Random.DefaultPrng.init(0xA1FB);
+        for ([_]c_int{ 1, 3, 8 }) |rows| {
+            const x = try randRows(prng.random(), rows);
+            defer _ = mlx.mlx_array_free(x);
+            const logits = try xfm.moeRouterLogits(x, mw);
+            defer _ = mlx.mlx_array_free(logits);
+            const gate: @import("../../sdk/blocks/moe/router_kernel.zig").RouterGate = .{ .x = x, .w = mw.shared_gate_vec };
+            const on = try xfm.computeMoeRouting(logits, gate);
+            defer _ = mlx.mlx_array_free(on.inds);
+            defer _ = mlx.mlx_array_free(on.norm_scores);
+            defer if (on.gate_logit.ctx != null) {
+                _ = mlx.mlx_array_free(on.gate_logit);
+            };
+            xfm.moe_calibration = .none;
+            const off = try xfm.computeMoeRouting(logits, gate);
+            xfm.moe_calibration = .token_alpha;
+            defer _ = mlx.mlx_array_free(off.inds);
+            defer _ = mlx.mlx_array_free(off.norm_scores);
+            defer if (off.gate_logit.ctx != null) {
+                _ = mlx.mlx_array_free(off.gate_logit);
+            };
+            // The fused router computed the shared gate's logit in both runs; calibration leaves its bits alone.
+            try testing.expect(on.gate_logit.ctx != null and off.gate_logit.ctx != null);
+            try ops.expectBitEqual(on.gate_logit, off.gate_logit);
+            try ops.expectBitEqual(on.inds, off.inds);
+            const n: usize = @intCast(rows);
+            var lg: [8 * 256]f32 = undefined;
+            var w_on: [8 * 16]f32 = undefined;
+            var w_off: [8 * 16]f32 = undefined;
+            try hostF32(logits, lg[0 .. n * 256]);
+            try hostF32(on.norm_scores, w_on[0 .. n * r]);
+            try hostF32(off.norm_scores, w_off[0 .. n * r]);
+            for (0..n) |i| {
+                const alpha = refAlpha(lg[i * 256 ..][0..256], r, 8);
+                if (r < 8) try testing.expect(alpha < 1.0) else try testing.expect(alpha > 1.0);
+                var s_on: f64 = 0;
+                var s_off: f64 = 0;
+                for (0..r) |j| {
+                    s_on += w_on[i * r + j];
+                    s_off += w_off[i * r + j];
+                }
+                try testing.expectApproxEqAbs(@as(f64, 1.0), s_off, 2e-2);
+                // One bf16 rounding per weight.
+                try testing.expectApproxEqAbs(alpha, s_on, 4e-3 * alpha);
+            }
+        }
+        // The unfused shared contribution (9 rows: no gate fold) and the fused one (1 row): full minus routed is the
+        // same with calibration on and off.
+        for ([_]c_int{ 1, 9 }) |rows| {
+            const x = try randRows(prng.random(), rows);
+            defer _ = mlx.mlx_array_free(x);
+            var shared: [2][9 * 64]f32 = undefined;
+            var routed_moved: f32 = 0;
+            var routed_prev: [9 * 64]f32 = undefined;
+            for ([_]bool{ true, false }, 0..) |cal, arm| {
+                xfm.moe_calibration = if (cal) .token_alpha else .none;
+                const full = try xfm.moeMLP(x, mw);
+                defer _ = mlx.mlx_array_free(full);
+                const routed = try routedOut(xfm, x);
+                defer _ = mlx.mlx_array_free(routed);
+                const m: usize = @intCast(rows * 64);
+                var f: [9 * 64]f32 = undefined;
+                var g: [9 * 64]f32 = undefined;
+                try hostF32(full, f[0..m]);
+                try hostF32(routed, g[0..m]);
+                for (0..m) |e| shared[arm][e] = f[e] - g[e];
+                if (arm == 1) {
+                    for (0..m) |e| routed_moved = @max(routed_moved, @abs(g[e] - routed_prev[e]));
+                } else @memcpy(routed_prev[0..m], g[0..m]);
+            }
+            xfm.moe_calibration = .token_alpha;
+            try testing.expect(routed_moved > 0);
+            for (0..@intCast(rows * 64)) |e| try testing.expectApproxEqAbs(shared[1][e], shared[0][e], 2e-2);
+        }
+    }
+}
+
+test "qwen4_exp plugin: token_alpha r=16 bills the engine's prefill like a pack that states 16 experts" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const bills = @import("../../engines/mlx/admission/bills.zig");
+    const a = testing.allocator;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var paths: [2][std.fs.max_path_bytes]u8 = undefined;
+    var dirs: [2]testing.TmpDir = .{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    const packs = [2][]const sdk.fixture.File{
+        try fixture.filesWith(arena.allocator(), 73, .bf16, .{ .experts = 256, .top_k = 8 }),
+        try fixture.filesWith(arena.allocator(), 73, .bf16, .{ .experts = 256, .top_k = 16 }),
+    };
+    var cfgs: [2]model.ModelConfig = undefined;
+    for (0..2) |i| {
+        for (packs[i]) |f| try dirs[i].dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+        const dir = paths[i][0..try dirs[i].dir.realPath(io, &paths[i])];
+        const env = @import("../../env.zig");
+        const k = env.override(.MLX_SERVE_MOE_TOP_K, if (i == 0) @as(?[*:0]const u8, "16") else null);
+        defer k.restore();
+        cfgs[i] = try model.parseConfig(io, a, dir);
+    }
+    defer for (&cfgs) |*c| c.deinit(a);
+    try testing.expectEqual(@as(u32, 16), cfgs[0].num_experts_per_tok);
+    try testing.expectEqual(cfgs[1].num_experts_per_tok, cfgs[0].num_experts_per_tok);
+    try testing.expectEqual(bills.prefillStreamBytesPerToken(&cfgs[1]), bills.prefillStreamBytesPerToken(&cfgs[0]));
+    try testing.expectEqual(bills.prefillFfnWidth(&cfgs[1]), bills.prefillFfnWidth(&cfgs[0]));
+}
+
+// The MoE and a plugin prefill on the default fixture, saved by the base commit and compared after the change
+// (`MLX_SERVE_GOLDEN_DIR`; unset, it skips): the routing without the flags is the base routing, bit for bit.
+// The base commit's outputs, as SHA-256 of each array's bytes; kernels pick tiles per GPU family, so they were
+// recorded on an M5-class (NAX) Mac and the test runs there only.
+const base_routing_sha256 = [4][]const u8{
+    "07fb7f0c11fceb893964f18a84214af66039548c6dd516895e412add56037d63",
+    "82eea6e40e7556f7fcf5bf56f2c04ad8bc815dd09c9244f8bf5a88caa77aa6bb",
+    "c4011c40a10c00362d86d4df6d7168e94e268bdee901e96be21cea8b2a831863",
+    "4e8ffd8c5fb60beb5f6c32e801c3594d1134771b7fff58f4eef1938cf6412f5e",
+};
+
+fn bf16Sha256(x: Array) ![64]u8 {
+    var c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(c);
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    try mlx.check(mlx.mlx_contiguous(&c, x, false, s));
+    try mlx.check(mlx.mlx_array_eval(c));
+    if (mlx.mlx_array_dtype(c) != .bfloat16) return error.TestExpectedBf16;
+    const p = mlx.mlx_array_data_bfloat16(c) orelse return error.TestNoHostData;
+    var d: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(p[0..mlx.mlx_array_size(c)]), &d, .{});
+    return std.fmt.bytesToHex(d, .lower);
+}
+
+test "qwen4_exp plugin: token_alpha golden, the MoE and a prefill without the flags equal the base commit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const t = try Twin.open(try fixture.files(arena.allocator(), 67, .bf16));
+    defer t.close();
+    const mw = &t.inner().moe_layers[0].mlp.moe;
+    var prng = std.Random.DefaultPrng.init(0xA1FA);
+    var outs: [4]Array = undefined;
+    for ([_]c_int{ 1, 3, 9 }, 0..) |rows, i| {
+        const x = try randRows(prng.random(), rows);
+        defer _ = mlx.mlx_array_free(x);
+        outs[i] = try t.inner().moeMLP(x, mw);
+        try mlx.check(mlx.mlx_array_eval(outs[i]));
+    }
+    var out: abi.ForwardOut = .{};
+    outs[3] = try t.plugin(null, 0, .prefill, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 }, &out, false);
+    try mlx.check(mlx.mlx_array_eval(outs[3]));
+    defer for (outs) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    for (outs, base_routing_sha256) |o, want| try testing.expectEqualStrings(want, &try bf16Sha256(o));
+}
